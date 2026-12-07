@@ -41,6 +41,10 @@
         <form id="public-upload-form" style="margin-top:0.9rem;display:flex;align-items:center;gap:0.75rem;flex-wrap:wrap;">
           <input id="public-file-input" type="file" accept=".csv,text/csv" multiple required style="font-size:0.86rem;max-width:100%;" />
           <button id="public-upload-btn" type="submit" class="btn btn-primary">Process CSV</button>
+          <label class="checkbox-row" title="Infer bus/LRT routes from ETS GTFS schedules, transit centre bays, and transfer taps when you don't tap off">
+            <input id="public-infer-missing" type="checkbox" />
+            <span>I don't tap off (infer routes from schedules)</span>
+          </label>
           <label class="checkbox-row">
             <input id="public-auto-pick" type="checkbox" />
             <span>Auto-pick first match</span>

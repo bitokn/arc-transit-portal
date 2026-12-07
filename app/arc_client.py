@@ -45,6 +45,7 @@ class RawTap:
     is_lrt: bool
     tap_type: str  # "entry" | "exit" | "missing"
     description: str
+    agency: str = ""
 
 
 def extract_form_fields(html: str, required_field: str) -> dict[str, str]:
@@ -235,6 +236,7 @@ def parse_arc_csv_bytes(content: bytes) -> list[RawTap]:
             continue
 
         location = (row.get("Location") or "").strip()
+        agency = (row.get("Agency") or "").strip()
         taps.append(
             RawTap(
                 timestamp=timestamp,
@@ -243,6 +245,7 @@ def parse_arc_csv_bytes(content: bytes) -> list[RawTap]:
                 is_lrt=service_type == "ETS LRT",
                 tap_type=tap_type,
                 description=description,
+                agency=agency,
             )
         )
     return taps

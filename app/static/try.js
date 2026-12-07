@@ -368,7 +368,7 @@ function renderSelectedMonth() {
             return `
               <tr>
                 <td class="mono">${escapeHtml(start)} &ndash; ${escapeHtml(end)}</td>
-                <td><strong>${escapeHtml(rt)}</strong>${badge}</td>
+                <td><strong>${escapeHtml(rt)}</strong>${r.is_guessed ? ' <span class="muted tiny">(guessed)</span>' : ""}${badge}</td>
                 <td>${escapeHtml(r.entry_stop)} &rarr; ${escapeHtml(r.exit_stop || "Unknown")}</td>
                 <td class="mono">${escapeHtml(formatDuration(r.duration_seconds))}</td>
                 <td><button type="button" class="btn btn-secondary btn-xs" data-action="edit" data-id="${r.id}">Edit</button></td>
@@ -418,20 +418,23 @@ $("public-upload-form").addEventListener("submit", async (e) => {
   const files = Array.from($("public-file-input").files || []);
   if (!files.length) return;
 
+  const inferMissing = $("public-infer-missing").checked;
   const btn = $("public-upload-btn");
   btn.disabled = true;
-  btn.textContent = "Processing…";
+  btn.textContent = inferMissing ? "Inferring schedules (~10–20s)…" : "Processing…";
 
   const logs = [];
   let added = 0;
+  let updated = 0;
   let skipped = 0;
-  const existingKeys = new Set(pubState.rides.map((r) => r.raw_tap_key));
+  const existingByKey = new Map(pubState.rides.map((r) => [r.raw_tap_key, r]));
 
   try {
     for (const file of files) {
       const fd = new FormData();
       fd.append("file", file);
       fd.append("auto_pick_first", String($("public-auto-pick").checked));
+      fd.append("infer_missing_taps", String(inferMissing));
       const resp = await fetch("/api/public/parse", { method: "POST", body: fd });
       if (!resp.ok) {
         const err = await resp.json().catch(() => ({}));
@@ -440,22 +443,32 @@ $("public-upload-form").addEventListener("submit", async (e) => {
       const data = await resp.json();
       logs.push(data.summary_text || "");
       for (const ride of data.rides || []) {
-        if (existingKeys.has(ride.raw_tap_key)) {
-          skipped += 1;
+        const prev = existingByKey.get(ride.raw_tap_key);
+        if (prev) {
+          if (prev.status === "incomplete" && ride.status !== "incomplete") {
+            const keepId = prev.id;
+            Object.assign(prev, ride, { id: keepId });
+            updated += 1;
+          } else {
+            skipped += 1;
+          }
           continue;
         }
-        existingKeys.add(ride.raw_tap_key);
         ride.id = pubState.nextId++;
         pubState.rides.push(ride);
+        existingByKey.set(ride.raw_tap_key, ride);
         added += 1;
       }
     }
     saveLocal();
     $("public-file-input").value = "";
-    $("public-output-title").textContent = `Parsed ${files.length} file${files.length === 1 ? "" : "s"} (${added} added, ${skipped} duplicates skipped)`;
+    const parts = [`${added} added`];
+    if (updated) parts.push(`${updated} inferred/updated`);
+    parts.push(`${skipped} duplicates skipped`);
+    $("public-output-title").textContent = `Parsed ${files.length} file${files.length === 1 ? "" : "s"} (${parts.join(", ")})`;
     $("public-output-pre").textContent = logs.join("\n\n");
     $("public-output-box").classList.remove("hidden");
-    showToast(`Added ${added} ride${added === 1 ? "" : "s"}.`);
+    showToast(updated ? `Added ${added}, updated ${updated} ride${updated === 1 ? "" : "s"}.` : `Added ${added} ride${added === 1 ? "" : "s"}.`);
     pubState.selectedMonth = null;
     renderAll();
   } catch (err) {

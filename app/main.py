@@ -156,24 +156,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return auth.require_myarc_owner(request)
 
     # Simple per-IP sliding-window rate limiter for unauthenticated /api/public/* endpoints
-    public_rate_hits: dict[str, list[float]] = defaultdict(list)
+    public_rate_hits: dict[tuple[str, str], list[float]] = defaultdict(list)
 
-    def enforce_public_rate_limit(request: Request) -> None:
+    def enforce_public_rate_limit(
+        request: Request,
+        *,
+        bucket: str = "default",
+        limit: int = PUBLIC_RATE_LIMIT_REQUESTS,
+    ) -> None:
         client_ip = (
             request.headers.get("x-forwarded-for", "").split(",")[0].strip()
             or (request.client.host if request.client else "unknown")
         )
         now = time.monotonic()
         cutoff = now - PUBLIC_RATE_LIMIT_WINDOW_SECONDS
-        recent = [t for t in public_rate_hits[client_ip] if t > cutoff]
-        if len(recent) >= PUBLIC_RATE_LIMIT_REQUESTS:
-            public_rate_hits[client_ip] = recent
+        key = (bucket, client_ip)
+        recent = [t for t in public_rate_hits[key] if t > cutoff]
+        if len(recent) >= limit:
+            public_rate_hits[key] = recent
             raise HTTPException(
                 status_code=429,
                 detail="Too many requests. Please wait a minute and try again.",
             )
         recent.append(now)
-        public_rate_hits[client_ip] = recent
+        public_rate_hits[key] = recent
 
     # --- Health, Root & Public Zero-Login Converter ---
 
@@ -196,9 +202,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         request: Request,
         file: UploadFile = File(...),
         auto_pick_first: bool = Form(False),
+        infer_missing_taps: bool = Form(False),
     ) -> dict[str, Any]:
         """Stateless Arc CSV parser & ETS route matcher — no login, no DB writes."""
-        enforce_public_rate_limit(request)
+        enforce_public_rate_limit(
+            request,
+            bucket="infer" if infer_missing_taps else "default",
+            limit=6 if infer_missing_taps else PUBLIC_RATE_LIMIT_REQUESTS,
+        )
         content = await file.read(PUBLIC_MAX_UPLOAD_BYTES + 1)
         if not content:
             raise HTTPException(status_code=400, detail="Uploaded CSV file is empty.")
@@ -214,11 +225,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except GTFSError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
+        gtfs_zip_path = (cfg.gtfs_cache_dir / "GTFS.zip") if infer_missing_taps else None
         return parse_arc_csv_stateless(
             content,
             patterns,
             source_name=file.filename or "uploaded_arc.csv",
             auto_pick_first=auto_pick_first,
+            infer_missing_taps=infer_missing_taps,
+            gtfs_zip_path=gtfs_zip_path,
         )
 
     @app.post("/api/public/render-png")

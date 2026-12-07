@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import logging
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from app.analyzer import HistoricalAnalyzer
@@ -12,8 +13,10 @@ from app.arc_client import ArcAuthError, ArcFetchError, RawTap, fetch_arc_export
 from app.config import Settings
 from app.db import Database, make_raw_tap_key
 from app.gtfs import load_all_patterns
+from app.infer import InferredTrip, infer_batch_missing_taps
 from app.transit import (
     RoutePattern,
+    build_lrt_patterns,
     find_matching_routes,
     is_suspicious_stop,
     normalize_stop_name,
@@ -31,6 +34,7 @@ class PairedTap:
     entry: RawTap
     exit: RawTap | None
     is_missing_fare: bool = False
+    missing_tap: RawTap | None = None
 
 
 def pair_taps(taps: list[RawTap]) -> tuple[list[PairedTap], list[str]]:
@@ -59,7 +63,9 @@ def pair_taps(taps: list[RawTap]) -> tuple[list[PairedTap], list[str]]:
             pending_exit = None
 
             if exit_tap.tap_type == "missing":
-                paired_rev.append(PairedTap(entry=tap, exit=None, is_missing_fare=True))
+                paired_rev.append(
+                    PairedTap(entry=tap, exit=None, is_missing_fare=True, missing_tap=exit_tap)
+                )
                 continue
 
             paired_rev.append(PairedTap(entry=tap, exit=exit_tap, is_missing_fare=False))
@@ -501,28 +507,78 @@ def run_arc_fetch_sync(
     )
 
 
+def _apply_inferred_trip(
+    ride: dict[str, Any],
+    inferred: InferredTrip,
+    *,
+    auto_pick_first: bool,
+) -> None:
+    """Mutates an incomplete ride dict in-place with inferred route/exit details."""
+    ride["is_guessed"] = True
+    ride["inference_confidence"] = inferred.confidence
+    ride["inference_method"] = inferred.method
+    ride["suggested_exit"] = None
+
+    if inferred.exit_stop:
+        ride["exit_stop"] = inferred.exit_stop
+    if inferred.end_time is not None:
+        end_iso = inferred.end_time.isoformat(timespec="seconds")
+        ride["end_time"] = end_iso
+        try:
+            start_dt = dt.datetime.fromisoformat(ride["start_time"])
+            dur = int((inferred.end_time - start_dt).total_seconds())
+            ride["duration_seconds"] = max(0, dur)
+        except ValueError:
+            pass
+
+    if inferred.candidate_routes and not auto_pick_first:
+        ride["route"] = None
+        ride["direction"] = None
+        ride["status"] = "needs_disambiguation"
+        ride["review_reason"] = "multiple_routes"
+        ride["candidate_routes"] = [
+            {
+                "route": r,
+                "direction": d,
+                "score": 0,
+                "history_count": 0,
+                "reason": "LRT transfer match",
+            }
+            for r, d in inferred.candidate_routes
+        ]
+        return
+
+    ride["route"] = inferred.route
+    ride["direction"] = inferred.direction
+    ride["status"] = "confirmed"
+    ride["review_reason"] = None
+    ride["candidate_routes"] = []
+
+
 def parse_arc_csv_stateless(
     csv_bytes: bytes,
     patterns: list[RoutePattern],
     *,
     source_name: str = "uploaded_arc.csv",
     auto_pick_first: bool = False,
+    infer_missing_taps: bool = False,
+    gtfs_zip_path: Path | None = None,
 ) -> dict[str, Any]:
     """Parses and matches an Arc CSV completely in memory (no DB reads or writes).
 
     Used by the public zero-login /try portal so visitors' trip data is never stored
     on the server and cannot touch the owner's database or credentials.
+    When infer_missing_taps=False (default), behaves strictly as a two-tap matcher.
     """
     taps = parse_arc_csv_bytes(csv_bytes)
     paired, tap_warnings = pair_taps(taps)
     empty_analyzer = HistoricalAnalyzer([])
 
     rides: list[dict[str, Any]] = []
+    paired_for_rides: list[tuple[int, PairedTap]] = []
     seen_keys: set[str] = set()
-    disambiguate_count = 0
-    review_count = 0
 
-    for idx, p in enumerate(paired, start=1):
+    for orig_idx, p in enumerate(paired):
         entry_iso = p.entry.timestamp.isoformat(timespec="seconds")
         exit_stop = p.exit.location if p.exit else None
         exit_iso = p.exit.timestamp.isoformat(timespec="seconds") if p.exit else None
@@ -538,19 +594,41 @@ def parse_arc_csv_stateless(
             auto_pick_first=auto_pick_first,
             source="public_upload",
         )
-        ride["id"] = idx
+        ride["id"] = len(rides) + 1
         ride["raw_tap_key"] = raw_key
         rides.append(ride)
+        paired_for_rides.append((orig_idx, p))
 
-        if ride["status"] == "needs_disambiguation":
-            disambiguate_count += 1
-        elif ride["status"] in {"needs_review", "incomplete"}:
-            review_count += 1
+    inferred_count = 0
+    if infer_missing_taps:
+        lrt_patterns = [p for p in patterns if p.is_lrt] or build_lrt_patterns()
+        confirmed_seed: list[tuple[str, str, str, int]] = [
+            (normalize_stop_name(r["entry_stop"]), r["route"], r["direction"], 3)
+            for r in rides
+            if r["status"] == "confirmed" and r.get("route") and r.get("direction")
+        ]
+        missing_items: list[tuple[int, RawTap, RawTap | None, RawTap | None]] = []
+        for ride_idx, (orig_idx, p) in enumerate(paired_for_rides):
+            if p.exit is None and rides[ride_idx]["status"] == "incomplete":
+                next_entry = paired[orig_idx + 1].entry if orig_idx + 1 < len(paired) else None
+                missing_items.append((ride_idx, p.entry, p.missing_tap, next_entry))
+
+        if missing_items:
+            inferred_map = infer_batch_missing_taps(
+                missing_items, confirmed_seed, gtfs_zip_path, lrt_patterns
+            )
+            for ride_idx, inf in inferred_map.items():
+                _apply_inferred_trip(rides[ride_idx], inf, auto_pick_first=auto_pick_first)
+                inferred_count += 1
+
+    disambiguate_count = sum(1 for r in rides if r["status"] == "needs_disambiguation")
+    review_count = sum(1 for r in rides if r["status"] in {"needs_review", "incomplete"})
 
     lines = [
         f"Source: {source_name}",
         (
             f"Summary: {len(rides)} rides parsed"
+            + (f", {inferred_count} inferred from schedule" if inferred_count else "")
             + (f", {disambiguate_count} need route choice" if disambiguate_count else "")
             + (f", {review_count} need review" if review_count else "")
         ),
@@ -565,6 +643,7 @@ def parse_arc_csv_stateless(
         "summary_text": "\n".join(lines),
         "counts": {
             "total": len(rides),
+            "inferred": inferred_count,
             "disambiguate": disambiguate_count,
             "review": review_count,
         },

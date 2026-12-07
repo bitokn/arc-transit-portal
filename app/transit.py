@@ -6,12 +6,20 @@ import re
 from dataclasses import dataclass
 
 BAD_STOP_NAMES = frozenset({"", "unknown", "rsfs default location"})
+_BAY_RE = re.compile(r"\s+Bay\s+(\w+)$", flags=re.IGNORECASE)
 
 
 def normalize_stop_name(name: str) -> str:
     """Normalize whitespace, strip trailing 'Bay X' suffixes, and lowercase."""
     cleaned = " ".join((name or "").replace("\xa0", " ").split()).strip()
-    return re.sub(r"\s+Bay\s+\w+$", "", cleaned, flags=re.IGNORECASE).lower()
+    return _BAY_RE.sub("", cleaned).lower()
+
+
+def extract_bay(name: str) -> str:
+    """Returns trailing bay code in uppercase (e.g. 'Transit Centre Bay D' -> 'D'), or ''."""
+    cleaned = " ".join((name or "").replace("\xa0", " ").split()).strip()
+    match = _BAY_RE.search(cleaned)
+    return match.group(1).upper() if match else ""
 
 
 def is_suspicious_stop(name: str | None) -> bool:
