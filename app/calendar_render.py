@@ -1,7 +1,9 @@
-"""Stable per-route color assignment and lightweight Pillow calendar PNG renderer.
+"""Original per-month route color assignment and lightweight Pillow calendar PNG renderer.
 
-Uses Pillow (~10 MB RAM) instead of matplotlib (~154 MB RAM) so PNG generation
-stays safe and fast on a 1 GB RAM GCP e2-micro VM.
+Preserves the exact color palette, lexicographical per-month assignment order,
+and direction shading (+40% lighter for secondary directions) from
+bus-tracking-manual's visualize_calendar.py, while rendering PNGs with Pillow
+(~10 MB RAM) instead of matplotlib (~154 MB RAM) for the e2-micro VM.
 """
 
 from __future__ import annotations
@@ -16,42 +18,38 @@ from PIL import Image, ImageDraw, ImageFont
 
 from app.db import Database
 
-# Fixed official Edmonton LRT colors
+# Fixed official Edmonton LRT colors (exact match to visualize_calendar.py)
 LRT_COLORS: dict[str, str] = {
     "Capital Line": "#003DA5",  # Deep Blue
     "Metro Line": "#C60C30",    # Deep Red
     "Valley Line": "#007A33",   # Deep Green
 }
 
-UNKNOWN_COLOR = "#8C95A6"
-
-# Curated high-contrast, legible 24-color palette (no invisible beige/pale yellows)
-ROUTE_PALETTE: tuple[str, ...] = (
-    "#E67E22",  # Vivid Orange
-    "#7E3AF2",  # Royal Purple
-    "#0891B2",  # Deep Cyan
-    "#D946EF",  # Bright Fuchsia
-    "#65A30D",  # Fresh Lime
-    "#DB2777",  # Rose Pink
-    "#0D9488",  # Teal
-    "#CA8A04",  # Ochre Gold
-    "#B45309",  # Burnt Amber
-    "#2563EB",  # Cobalt Blue
-    "#9333EA",  # Violet
-    "#059669",  # Emerald
-    "#E11D48",  # Crimson Rose
-    "#4F46E5",  # Indigo
-    "#0284C7",  # Sky Blue
-    "#C2410C",  # Terracotta
-    "#15803D",  # Forest Green
-    "#A21CAF",  # Plum
-    "#9A3412",  # Rust Brown
-    "#0F766E",  # Pine Teal
-    "#B91C1C",  # Brick Red
-    "#4338CA",  # Deep Indigo
-    "#4D7C0F",  # Olive Moss
-    "#6D28D9",  # Amethyst
+# Distinguishable high-contrast palette (20 colors), exact match to visualize_calendar.py
+DEFAULT_COLORS: tuple[str, ...] = (
+    "#FFE119",  # Yellow
+    "#F58231",  # Orange
+    "#911EB4",  # Purple
+    "#42D4F4",  # Cyan
+    "#F032E6",  # Magenta
+    "#BFEF45",  # Lime
+    "#FABED4",  # Pink
+    "#469990",  # Teal
+    "#DCBEFF",  # Lavender
+    "#9A6324",  # Brown
+    "#FFFAC8",  # Beige
+    "#800000",  # Maroon
+    "#AAFFC3",  # Mint
+    "#808000",  # Olive
+    "#FFD8B1",  # Apricot
+    "#000075",  # Navy
+    "#A9A9A9",  # Grey
+    "#FFD700",  # Gold
+    "#8B4513",  # Saddle Brown
+    "#D2B48C",  # Tan
 )
+
+UNKNOWN_COLOR = "#A9A9A9"
 
 
 def hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
@@ -67,101 +65,73 @@ def rgb_to_hex(rgb: tuple[int, int, int]) -> str:
     )
 
 
-def lighten_hex(hex_color: str, factor: float = 0.38) -> str:
-    r, g, b = hex_to_rgb(hex_color)
-    return rgb_to_hex(
-        (
+def adjust_color(base_color: str, factor: float = 0.0) -> str:
+    """Adjusts brightness exactly like visualize_calendar.adjust_color.
+
+    factor > 0 lightens toward white; factor < 0 darkens toward black.
+    """
+    r, g, b = hex_to_rgb(base_color)
+    if factor > 0:
+        rgb = (
             int(round(r + (255 - r) * factor)),
             int(round(g + (255 - g) * factor)),
             int(round(b + (255 - b) * factor)),
         )
-    )
-
-
-def darken_hex(hex_color: str, factor: float = 0.22) -> str:
-    r, g, b = hex_to_rgb(hex_color)
-    return rgb_to_hex(
-        (
-            int(round(r * (1.0 - factor))),
-            int(round(g * (1.0 - factor))),
-            int(round(b * (1.0 - factor))),
+        return rgb_to_hex(rgb)
+    if factor < 0:
+        rgb = (
+            int(round(r * (1.0 + factor))),
+            int(round(g * (1.0 + factor))),
+            int(round(b * (1.0 + factor))),
         )
-    )
+        return rgb_to_hex(rgb)
+    return base_color.upper()
 
 
-def _route_sort_key(route: str) -> tuple[int, int, str]:
-    """Natural sort: LRT lines first, then numeric bus routes in numeric order, then others."""
-    if route in LRT_COLORS:
-        return (0, list(LRT_COLORS.keys()).index(route), route)
-    if route == "Unknown Route":
-        return (3, 0, route)
-    digits = "".join(ch for ch in route if ch.isdigit())
-    if digits:
-        return (1, int(digits), route)
-    return (2, 0, route)
+def get_route_color_map(routes: list[tuple[str, str]]) -> dict[str, dict[str, str]]:
+    """Assigns colors per month using the exact original visualize_calendar.py algorithm."""
+    sorted_routes = sorted(set(routes))
+    unique_route_names = sorted({r for r, _ in sorted_routes})
 
-
-def get_stable_route_colors(db: Database, routes: list[str]) -> dict[str, str]:
-    """Returns a persistent hex color per route, assigning and saving any new routes."""
-    existing = db.get_all_route_colors()
-    used_colors = set(existing.values())
-    result: dict[str, str] = {}
-
-    for route in sorted(set(routes), key=_route_sort_key):
-        if not route or route == "Unknown Route":
-            result[route or "Unknown Route"] = UNKNOWN_COLOR
-            continue
+    base_colors: dict[str, str] = {}
+    non_lrt_count = 0
+    for route in unique_route_names:
         if route in LRT_COLORS:
-            result[route] = LRT_COLORS[route]
-            continue
-        if route in existing:
-            result[route] = existing[route]
-            continue
+            base_colors[route] = LRT_COLORS[route]
+        else:
+            palette_idx = non_lrt_count % len(DEFAULT_COLORS)
+            wrap_count = non_lrt_count // len(DEFAULT_COLORS)
+            base_color = DEFAULT_COLORS[palette_idx]
+            if wrap_count > 0:
+                darken_factor = max(-0.8, -0.2 * wrap_count)
+                base_colors[route] = adjust_color(base_color, factor=darken_factor)
+            else:
+                base_colors[route] = base_color
+            non_lrt_count += 1
 
-        # Pick first unused palette color; if exhausted, wrap with progressive darkening
-        chosen = None
-        for color in ROUTE_PALETTE:
-            if color not in used_colors:
-                chosen = color
-                break
-        if chosen is None:
-            idx = len(existing) % len(ROUTE_PALETTE)
-            wrap = (len(existing) // len(ROUTE_PALETTE)) + 1
-            chosen = darken_hex(ROUTE_PALETTE[idx], min(0.55, 0.2 * wrap))
+    color_map: dict[str, dict[str, str]] = {}
+    for route, direction in sorted_routes:
+        if route not in color_map:
+            color_map[route] = {}
+        directions = sorted({d for r, d in sorted_routes if r == route})
+        dir_idx = directions.index(direction)
+        shade_factor = 0.0 if dir_idx == 0 else 0.4
+        color_map[route][direction] = adjust_color(base_colors[route], factor=shade_factor)
 
-        db.save_route_color(route, chosen)
-        existing[route] = chosen
-        used_colors.add(chosen)
-        result[route] = chosen
-
-    return result
+    return color_map
 
 
 def build_direction_color_map(
     db: Database, rides: list[dict[str, Any]]
 ) -> dict[str, dict[str, str]]:
-    """Maps route -> direction -> hex color (base color for 1st direction, lighter for 2nd)."""
-    dirs_by_route: dict[str, set[str]] = {}
+    """Builds the per-month route -> direction -> hex color map for the given rides."""
+    _ = db  # Kept in signature for compatibility; per-month colors are computed directly from month rides
+    route_pairs: list[tuple[str, str]] = []
     for r in rides:
-        route = r.get("route") or "Unknown Route"
-        direction = r.get("direction") or "Unknown Dir"
-        dirs_by_route.setdefault(route, set()).add(direction)
-
-    base_colors = get_stable_route_colors(db, list(dirs_by_route.keys()))
-    color_map: dict[str, dict[str, str]] = {}
-
-    for route in sorted(dirs_by_route.keys(), key=_route_sort_key):
-        base = base_colors.get(route, UNKNOWN_COLOR)
-        sorted_dirs = sorted(dirs_by_route[route])
-        color_map[route] = {}
-        for idx, direction in enumerate(sorted_dirs):
-            if idx == 0:
-                color_map[route][direction] = base
-            elif idx == 1:
-                color_map[route][direction] = lighten_hex(base, 0.36)
-            else:
-                color_map[route][direction] = darken_hex(base, 0.20)
-    return color_map
+        route = (r.get("route") or "Unknown Route").strip()
+        direction = (r.get("direction") or "Unknown Dir").strip()
+        route_pairs.append((route, direction))
+    return get_route_color_map(route_pairs)
 
 
 def build_month_calendar_payload(
@@ -180,8 +150,8 @@ def build_month_calendar_payload(
             continue
         if start_dt.year != year or start_dt.month != month:
             continue
-        route = r.get("route") or "Unknown Route"
-        direction = r.get("direction") or "Unknown Dir"
+        route = (r.get("route") or "Unknown Route").strip()
+        direction = (r.get("direction") or "Unknown Dir").strip()
         color = color_map.get(route, {}).get(direction, UNKNOWN_COLOR)
         days_map.setdefault(start_dt.day, []).append(
             {

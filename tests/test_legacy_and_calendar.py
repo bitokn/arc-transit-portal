@@ -9,9 +9,11 @@ from pathlib import Path
 from PIL import Image
 
 from app.calendar_render import (
+    DEFAULT_COLORS,
     LRT_COLORS,
+    adjust_color,
     build_month_calendar_payload,
-    get_stable_route_colors,
+    get_route_color_map,
     render_calendar_png,
 )
 from app.db import Database
@@ -98,16 +100,25 @@ def test_legacy_bundle_json_and_corrections_import(tmp_path: Path):
     assert len(active) == 2
 
 
-def test_stable_colors_and_pillow_png_render(tmp_path: Path):
+def test_original_per_month_colors_and_pillow_png_render(tmp_path: Path):
     db = Database(tmp_path / "cal.db")
     user = db.upsert_user("owner@example.com")
 
-    c1 = get_stable_route_colors(db, ["Capital Line", "5", "51"])
-    assert c1["Capital Line"] == LRT_COLORS["Capital Line"]
-    # Adding route "4" later must NOT change existing route "5" or "51" colors
-    c2 = get_stable_route_colors(db, ["Capital Line", "4", "5", "51"])
-    assert c2["5"] == c1["5"]
-    assert c2["51"] == c1["51"]
+    # Verify exact original lexicographical order: "4" -> index 0, "404" -> index 1, "5" -> index 2
+    cmap = get_route_color_map(
+        [
+            ("Capital Line", "Century Park"),
+            ("Capital Line", "Clareview"),
+            ("5", "Coliseum"),
+            ("404", "Southgate"),
+            ("4", "Capilano"),
+        ]
+    )
+    assert cmap["Capital Line"]["Century Park"] == LRT_COLORS["Capital Line"]
+    assert cmap["Capital Line"]["Clareview"] == adjust_color(LRT_COLORS["Capital Line"], 0.4)
+    assert cmap["4"]["Capilano"] == DEFAULT_COLORS[0]
+    assert cmap["404"]["Southgate"] == DEFAULT_COLORS[1]
+    assert cmap["5"]["Coliseum"] == DEFAULT_COLORS[2]
 
     csv_bytes = (
         "Route,Direction,Entry Stop,Exit Stop,Start Time,End Time,Duration,Is Guessed\n"
@@ -119,6 +130,8 @@ def test_stable_colors_and_pillow_png_render(tmp_path: Path):
     payload = build_month_calendar_payload(db, user["id"], 2030, 1)
     assert payload["total_rides"] == 2
     assert len(payload["days"]["15"]) == 2
+    assert payload["days"]["15"][0]["color"] == DEFAULT_COLORS[0]
+    assert payload["days"]["15"][1]["color"] == LRT_COLORS["Capital Line"]
 
     png_bytes = render_calendar_png(payload)
     assert png_bytes.startswith(b"\x89PNG\r\n\x1a\n")
