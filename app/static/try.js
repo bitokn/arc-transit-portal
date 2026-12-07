@@ -548,8 +548,11 @@ $("pub-copy-text").addEventListener("click", async () => {
 
 $("pub-png-btn").addEventListener("click", async () => {
   if (!pubState.selectedMonth) return;
+  const btn = $("pub-png-btn");
   const [year, month] = pubState.selectedMonth.split("-").map(Number);
   const rides = getSelectedMonthRides();
+  btn.disabled = true;
+  btn.textContent = "Rendering…";
   try {
     const resp = await fetch("/api/public/render-png", {
       method: "POST",
@@ -562,9 +565,18 @@ $("pub-png-btn").addEventListener("click", async () => {
     }
     const blob = await resp.blob();
     const url = URL.createObjectURL(blob);
-    window.open(url, "_blank", "noopener");
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${pubState.selectedMonth.replace("-", "_")}.png`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
   } catch (err) {
     showToast(err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "PNG";
   }
 });
 
