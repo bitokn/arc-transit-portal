@@ -321,7 +321,7 @@ function renderCalendar(data) {
             const key = `${r.route}||${r.direction}`;
             const dimmed = state.routeFilter && state.routeFilter !== key ? "dimmed" : "";
             const pending = r.status !== "confirmed" ? "pending-stripe" : "";
-            const txtColor = luminance(r.color) > 165 ? "#161C24" : "#FFFFFF";
+            const txtColor = luminance(r.color) > 155 ? "#000000" : "#FFFFFF";
             const tooltip = `${r.route} (${r.direction}) · ${r.time_label} · ${r.entry_stop} → ${r.exit_stop || "Unknown"} (${formatDuration(r.duration_seconds)})`;
             return `
               <button type="button"
@@ -334,9 +334,10 @@ function renderCalendar(data) {
               </button>`;
           })
           .join("");
+        const dayColor = luminance(rides[0].color) > 155 ? "#000000" : "#FFFFFF";
         cells.push(`
           <div class="cal-cell has-rides">
-            <span class="cal-day-badge">${day}</span>
+            <span class="cal-day-badge" style="color:${dayColor}">${day}</span>
             ${bars}
           </div>`);
       }
@@ -368,7 +369,7 @@ function renderTable(rides) {
   $("table-count-label").textContent = `${rides.length} ride${rides.length === 1 ? "" : "s"} in ${state.selectedMonth}`;
   const tbody = $("rides-table-body");
   if (rides.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="6" class="muted">No rides found for this month.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="5" class="muted">No rides found for this month.</td></tr>`;
     return;
   }
 
@@ -377,6 +378,10 @@ function renderTable(rides) {
       const start = r.start_time.replace("T", " ").slice(0, 16);
       const end = r.end_time ? r.end_time.slice(11, 16) : "—";
       const routeText = r.route ? `${r.route} (${r.direction || ""})` : "Unknown";
+      const statusBadge =
+        r.status !== "confirmed"
+          ? ` <span class="status-tag status-${escapeHtml(r.status)}">${escapeHtml(r.status.replaceAll("_", " "))}</span>`
+          : "";
       const actionBtn =
         r.status === "deleted"
           ? `<button type="button" class="btn btn-secondary btn-xs" data-action="restore-ride" data-ride-id="${r.id}">Restore</button>`
@@ -384,10 +389,9 @@ function renderTable(rides) {
       return `
         <tr>
           <td class="mono">${escapeHtml(start)} &ndash; ${escapeHtml(end)}</td>
-          <td><strong>${escapeHtml(routeText)}</strong>${r.is_guessed ? ' <span class="muted tiny">(guessed)</span>' : ""}</td>
+          <td><strong>${escapeHtml(routeText)}</strong>${r.is_guessed ? ' <span class="muted tiny">(guessed)</span>' : ""}${statusBadge}</td>
           <td>${escapeHtml(r.entry_stop)} &rarr; ${escapeHtml(r.exit_stop || "Unknown")}${r.note ? `<div class="muted tiny">Note: ${escapeHtml(r.note)}</div>` : ""}</td>
           <td class="mono">${escapeHtml(formatDuration(r.duration_seconds))}</td>
-          <td><span class="status-tag status-${escapeHtml(r.status)}">${escapeHtml(r.status.replaceAll("_", " "))}</span></td>
           <td>${actionBtn}</td>
         </tr>`;
     })
@@ -402,17 +406,21 @@ async function loadRuns() {
     return;
   }
   container.innerHTML = data.runs
-    .map(
-      (run) => `
+    .map((run) => {
+      const statusTag =
+        run.status !== "ok"
+          ? `<span class="status-tag status-needs_review">${escapeHtml(run.status)}</span>`
+          : "";
+      return `
       <div class="run-item">
         <div class="run-item-top">
           <strong>#${run.id} · ${escapeHtml(run.trigger_type)} ${run.source_name ? `(${escapeHtml(run.source_name)})` : ""}</strong>
-          <span class="status-tag status-${run.status === "ok" ? "confirmed" : "needs_review"}">${escapeHtml(run.status)}</span>
+          ${statusTag}
         </div>
         <div class="muted tiny" style="margin-bottom:0.4rem">${escapeHtml(run.started_at)}</div>
         <pre>${escapeHtml(run.summary_text || run.error_message || "")}</pre>
-      </div>`
-    )
+      </div>`;
+    })
     .join("");
 }
 

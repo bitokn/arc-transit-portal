@@ -228,151 +228,146 @@ def _text_luminance(hex_color: str) -> float:
 
 
 def render_calendar_png(payload: dict[str, Any]) -> bytes:
-    """Renders a crisp, high-resolution month calendar PNG using Pillow (~10 MB RAM)."""
+    """Renders a crisp Matplotlib-style month calendar PNG using Pillow (~10 MB RAM).
+
+    Matches visualize_calendar.py's clean white canvas, flat lightgray empty cells,
+    sharp edge-to-edge stacked route bars with white dividers, and classic legend,
+    while keeping route numbers legible inside each bar.
+    """
     weeks: list[list[int]] = payload["weeks"]
     days_data: dict[str, list[dict[str, Any]]] = payload["days"]
     legend: list[dict[str, Any]] = payload["legend"]
     month_name: str = payload["month_name"]
 
     cell_size = 164
-    gap = 6
-    margin = 48
-    title_h = 74
-    header_h = 38
-    legend_w = 340
-    legend_gap = 36
+    border_w = 2
+    margin = 44
+    title_h = 56
+    header_h = 36
+    legend_w = 310
+    legend_gap = 34
 
-    grid_w = 7 * cell_size + 6 * gap
-    grid_h = len(weeks) * cell_size + (len(weeks) - 1) * gap
+    grid_w = 7 * cell_size
+    grid_h = len(weeks) * cell_size
 
-    legend_item_h = 30
-    legend_needed_h = 54 + max(1, len(legend)) * legend_item_h + 24
-    content_h = max(header_h + grid_h, legend_needed_h)
+    legend_item_h = 28
+    legend_box_h = 46 + max(1, len(legend)) * legend_item_h + 14
+    content_h = max(header_h + grid_h, legend_box_h)
 
     img_w = margin * 2 + grid_w + legend_gap + legend_w
     img_h = margin * 2 + title_h + content_h
 
-    img = Image.new("RGB", (img_w, img_h), "#F8F9FB")
+    img = Image.new("RGB", (img_w, img_h), "#FFFFFF")
     draw = ImageDraw.Draw(img)
 
-    title_font = _load_font(34, bold=True)
-    subtitle_font = _load_font(16, bold=False)
-    dow_font = _load_font(18, bold=True)
-    day_font = _load_font(18, bold=True)
+    title_font = _load_font(30, bold=True)
+    dow_font = _load_font(18, bold=False)
+    day_font = _load_font(16, bold=False)
     bar_font = _load_font(13, bold=True)
-    legend_title_font = _load_font(20, bold=True)
-    legend_font = _load_font(15, bold=False)
-
-    # Title
-    draw.text((margin, margin), month_name, fill="#111827", font=title_font)
-    total_rides = payload.get("total_rides", 0)
-    draw.text(
-        (margin, margin + 44),
-        f"{total_rides} ride{'s' if total_rides != 1 else ''} recorded",
-        fill="#4B5563",
-        font=subtitle_font,
-    )
+    legend_title_font = _load_font(17, bold=False)
+    legend_font = _load_font(14, bold=False)
 
     grid_x0 = margin
     grid_y0 = margin + title_h
 
+    # Centered title over the calendar grid (matching plt.title)
+    tbox = draw.textbbox((0, 0), month_name, font=title_font)
+    tw = tbox[2] - tbox[0]
+    draw.text(
+        (grid_x0 + (grid_w - tw) // 2, margin + 6),
+        month_name,
+        fill="#000000",
+        font=title_font,
+    )
+
     # Day-of-week headers
     dow_names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
     for col_idx, name in enumerate(dow_names):
-        cx = grid_x0 + col_idx * (cell_size + gap) + cell_size // 2
+        cx = grid_x0 + col_idx * cell_size + cell_size // 2
         bbox = draw.textbbox((0, 0), name, font=dow_font)
-        tw = bbox[2] - bbox[0]
-        draw.text((cx - tw // 2, grid_y0 + 6), name, fill="#374151", font=dow_font)
+        w = bbox[2] - bbox[0]
+        draw.text((cx - w // 2, grid_y0 + 6), name, fill="#111111", font=dow_font)
 
     cells_y0 = grid_y0 + header_h
 
-    # Calendar cells
+    # Calendar squares (sharp corners, white dividers — exact matplotlib grid look)
     for row_idx, week in enumerate(weeks):
-        y0 = cells_y0 + row_idx * (cell_size + gap)
+        y0 = cells_y0 + row_idx * cell_size
         for col_idx, day in enumerate(week):
             if day == 0:
                 continue
-            x0 = grid_x0 + col_idx * (cell_size + gap)
+            x0 = grid_x0 + col_idx * cell_size
             x1 = x0 + cell_size
             y1 = y0 + cell_size
 
             trips = days_data.get(str(day), [])
             if not trips:
-                draw.rounded_rectangle(
-                    [x0, y0, x1, y1], radius=8, fill="#E5E7EB", outline="#FFFFFF", width=2
+                draw.rectangle(
+                    [x0, y0, x1, y1], fill="#D3D3D3", outline="#FFFFFF", width=border_w
                 )
-                draw.text((x0 + 10, y0 + 8), str(day), fill="#4B5563", font=day_font)
+                draw.text((x0 + 8, y0 + 7), str(day), fill="#000000", font=day_font)
             else:
-                # Draw stacked horizontal bars (top = earliest ride, bottom = latest)
-                draw.rounded_rectangle(
-                    [x0, y0, x1, y1], radius=8, fill="#FFFFFF", outline="#D1D5DB", width=1
-                )
                 n = len(trips)
-                inner_pad = 2
-                avail_h = cell_size - inner_pad * 2
-                bar_h = avail_h / n
+                bar_h = cell_size / n
                 for i, trip in enumerate(trips):
-                    by0 = int(round(y0 + inner_pad + i * bar_h))
-                    by1 = int(round(y0 + inner_pad + (i + 1) * bar_h))
-                    if i < n - 1:
-                        by1 = max(by0 + 1, by1 - 1)
+                    by0 = int(round(y0 + i * bar_h))
+                    by1 = int(round(y0 + (i + 1) * bar_h))
                     color = trip["color"]
                     draw.rectangle(
-                        [x0 + inner_pad, by0, x1 - inner_pad, by1],
+                        [x0, by0, x1, by1],
                         fill=color,
+                        outline="#FFFFFF",
+                        width=border_w,
                     )
-                    # Draw short route label inside bar if bar is tall enough
-                    if (by1 - by0) >= 22:
+                    # Keep route label cleanly inside each bar when tall enough
+                    if (by1 - by0) >= 20:
                         label_text = trip["route"]
-                        txt_fill = "#111827" if _text_luminance(color) > 165 else "#FFFFFF"
+                        txt_fill = "#000000" if _text_luminance(color) > 155 else "#FFFFFF"
                         tb = draw.textbbox((0, 0), label_text, font=bar_font)
-                        tw = tb[2] - tb[0]
-                        th = tb[3] - tb[1]
-                        tx = x1 - inner_pad - tw - 8
-                        ty = by0 + (by1 - by0 - th) // 2 - 1
+                        lw = tb[2] - tb[0]
+                        lh = tb[3] - tb[1]
+                        tx = x1 - lw - 9
+                        ty = by0 + (by1 - by0 - lh) // 2 - 1
                         draw.text((tx, ty), label_text, fill=txt_fill, font=bar_font)
 
-                # Day number badge in top-left for guaranteed legibility over any route color
-                day_str = str(day)
-                db_box = draw.textbbox((0, 0), day_str, font=day_font)
-                dw = db_box[2] - db_box[0]
-                dh = db_box[3] - db_box[1]
-                draw.rounded_rectangle(
-                    [x0 + 7, y0 + 6, x0 + 7 + dw + 12, y0 + 6 + dh + 8],
-                    radius=5,
-                    fill="#FFFFFF",
-                )
-                draw.text((x0 + 13, y0 + 8), day_str, fill="#111827", font=day_font)
+                # Plain top-left day number with automatic contrast against the top bar
+                top_color = trips[0]["color"]
+                day_fill = "#000000" if _text_luminance(top_color) > 155 else "#FFFFFF"
+                draw.text((x0 + 8, y0 + 7), str(day), fill=day_fill, font=day_font)
 
-    # Legend panel
+    # Classic Matplotlib-style legend vertically centered alongside the grid
     lx0 = grid_x0 + grid_w + legend_gap
-    ly0 = cells_y0
-    legend_h = max(140, 52 + len(legend) * legend_item_h + 18)
-    draw.rounded_rectangle(
-        [lx0, ly0, lx0 + legend_w, ly0 + legend_h],
-        radius=12,
+    ly0 = cells_y0 + max(0, (grid_h - legend_box_h) // 2)
+    draw.rectangle(
+        [lx0, ly0, lx0 + legend_w, ly0 + legend_box_h],
         fill="#FFFFFF",
-        outline="#E5E7EB",
+        outline="#CCCCCC",
         width=1,
     )
-    draw.text((lx0 + 20, ly0 + 16), "Routes", fill="#111827", font=legend_title_font)
+    lt_box = draw.textbbox((0, 0), "Routes", font=legend_title_font)
+    lt_w = lt_box[2] - lt_box[0]
+    draw.text(
+        (lx0 + (legend_w - lt_w) // 2, ly0 + 12),
+        "Routes",
+        fill="#000000",
+        font=legend_title_font,
+    )
 
     if not legend:
-        draw.text((lx0 + 20, ly0 + 56), "No rides this month", fill="#6B7280", font=legend_font)
+        draw.text((lx0 + 18, ly0 + 48), "No rides", fill="#666666", font=legend_font)
     else:
         for i, item in enumerate(legend):
-            iy = ly0 + 54 + i * legend_item_h
-            draw.rounded_rectangle(
-                [lx0 + 20, iy + 2, lx0 + 44, iy + 20],
-                radius=4,
+            iy = ly0 + 44 + i * legend_item_h
+            draw.rectangle(
+                [lx0 + 16, iy + 3, lx0 + 44, iy + 19],
                 fill=item["color"],
-                outline="#D1D5DB",
+                outline="#FFFFFF",
                 width=1,
             )
             label = item["label"]
-            if len(label) > 32:
-                label = label[:31] + "…"
-            draw.text((lx0 + 54, iy + 2), label, fill="#1F2937", font=legend_font)
+            if len(label) > 30:
+                label = label[:29] + "…"
+            draw.text((lx0 + 54, iy + 2), label, fill="#111111", font=legend_font)
 
     buf = io.BytesIO()
     img.save(buf, format="PNG", optimize=True)
