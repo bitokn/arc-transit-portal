@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 
 from app.arc_client import parse_arc_csv_bytes
 from app.config import Settings
-from app.infer import GTFSIndex, infer_missing_trip
+from app.infer import infer_single_missing_trip
 from app.main import create_app
 from app.transit import build_lrt_patterns, extract_bay
 
@@ -106,11 +106,10 @@ def test_tier1_transfer_multi_agency_and_terminus_exclusion(tmp_path: Path):
     assert taps[0].agency == "St. Albert Transit"
     assert taps[1].tap_type == "missing"
 
-    idx = GTFSIndex.from_zip(zip_path, {t.location for t in taps if t.tap_type == "entry"})
     lrt = build_lrt_patterns()
 
     # Leg 1: Southgate Bay D at 08:09 -> missing transfer at WEM Bay A at 08:40 => 55 West Edm Mall
-    inf1 = infer_missing_trip(taps[2], taps[1], taps[0], idx, lrt)
+    inf1 = infer_single_missing_trip(taps[2], taps[1], taps[0], zip_path, lrt)
     assert inf1 is not None
     assert inf1.route == "55"
     assert inf1.direction == "West Edm Mall"
@@ -119,7 +118,7 @@ def test_tier1_transfer_multi_agency_and_terminus_exclusion(tmp_path: Path):
     assert inf1.end_time == dt.datetime(2030, 12, 2, 8, 34)
 
     # Leg 2: WEM Bay B + St. Albert Transit => 205 St. Albert (NOT arriving 205 West Edmonton terminus!)
-    inf2 = infer_missing_trip(taps[0], None, None, idx, lrt)
+    inf2 = infer_single_missing_trip(taps[0], None, None, zip_path, lrt)
     assert inf2 is not None
     assert inf2.route == "205"
     assert inf2.direction == "St. Albert"
@@ -137,8 +136,7 @@ def test_after_midnight_and_lrt_hub_mapping_and_ambiguity(tmp_path: Path):
         "Dec-03-2030,12:14 AM,Usage,Pass Use On Entry,Southgate Transit Centre Bay D,Edmonton Transit Service,ETS Local,U-Pass,,\n"
     ).encode("utf-8")
     taps = parse_arc_csv_bytes(csv_late)
-    idx = GTFSIndex.from_zip(zip_path, {"Southgate Transit Centre Bay D"})
-    inf_late = infer_missing_trip(taps[1], taps[0], None, idx, lrt)
+    inf_late = infer_single_missing_trip(taps[1], taps[0], None, zip_path, lrt)
     assert inf_late is not None
     assert inf_late.route == "55"
 
@@ -149,7 +147,7 @@ def test_after_midnight_and_lrt_hub_mapping_and_ambiguity(tmp_path: Path):
         "Dec-03-2030,09:10 AM,Usage,Pass Use On Entry,University Station,Edmonton Transit Service,ETS LRT,U-Pass,,\n"
     ).encode("utf-8")
     ltaps = parse_arc_csv_bytes(csv_lrt)
-    inf_lrt = infer_missing_trip(ltaps[1], ltaps[0], None, None, lrt)
+    inf_lrt = infer_single_missing_trip(ltaps[1], ltaps[0], None, None, lrt)
     assert inf_lrt is not None
     assert inf_lrt.route == "Capital Line"
     assert inf_lrt.exit_stop == "Southgate Station"
@@ -162,7 +160,7 @@ def test_after_midnight_and_lrt_hub_mapping_and_ambiguity(tmp_path: Path):
         "Dec-03-2030,09:10 AM,Usage,Pass Use On Entry,Corona Station,Edmonton Transit Service,ETS LRT,U-Pass,,\n"
     ).encode("utf-8")
     ataps = parse_arc_csv_bytes(csv_lrt_ambig)
-    inf_ambig = infer_missing_trip(ataps[1], ataps[0], None, None, lrt)
+    inf_ambig = infer_single_missing_trip(ataps[1], ataps[0], None, None, lrt)
     assert inf_ambig is not None
     assert len(inf_ambig.candidate_routes) == 2
 

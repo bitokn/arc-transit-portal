@@ -226,7 +226,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
         gtfs_zip_path = (cfg.gtfs_cache_dir / "GTFS.zip") if infer_missing_taps else None
-        return parse_arc_csv_stateless(
+        from starlette.concurrency import run_in_threadpool
+
+        return await run_in_threadpool(
+            parse_arc_csv_stateless,
             content,
             patterns,
             source_name=file.filename or "uploaded_arc.csv",
