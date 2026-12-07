@@ -1,0 +1,287 @@
+"""ETS GTFS static feed downloader and streaming pattern cache.
+
+Downloads City of Edmonton's GTFS.zip (~22 MB), caches it for 7 days (or until
+feed_end_date), falls back to the cached zip if offline, and extracts distinct
+bus stop sequences into bus_patterns.json (~460 KB) once per feed_version.
+"""
+
+from __future__ import annotations
+
+import csv
+import datetime as dt
+import io
+import json
+import logging
+import os
+import time
+import zipfile
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterator
+
+import requests
+
+from app.transit import RoutePattern, build_lrt_patterns, normalize_stop_name
+
+logger = logging.getLogger(__name__)
+
+FEED_URL = "https://gtfs.edmonton.ca/TMGTFSRealTimeWebService/GTFS/GTFS.zip"
+MAX_AGE = dt.timedelta(days=7)
+BUS_ROUTE_TYPE = "3"
+
+
+class GTFSError(Exception):
+    """Raised when the GTFS feed cannot be downloaded or parsed."""
+
+
+@dataclass(frozen=True)
+class GTFSCacheStatus:
+    has_zip: bool
+    has_patterns: bool
+    feed_version: str | None
+    feed_start_date: str | None
+    feed_end_date: str | None
+    age_days: float | None
+    is_stale: bool
+    pattern_count: int
+
+
+def _read_table(zf: zipfile.ZipFile, name: str) -> Iterator[dict[str, str]]:
+    with zf.open(name) as f:
+        yield from csv.DictReader(io.TextIOWrapper(f, encoding="utf-8-sig", newline=""))
+
+
+def _clean(value: str | None) -> str:
+    return (value or "").strip()
+
+
+def read_feed_info(zip_path: Path) -> dict[str, str]:
+    try:
+        with zipfile.ZipFile(zip_path) as zf:
+            row = next(_read_table(zf, "feed_info.txt"), {})
+        return {_clean(k): _clean(v) for k, v in row.items()}
+    except (zipfile.BadZipFile, KeyError, OSError):
+        return {}
+
+
+def is_feed_stale(zip_path: Path, today: dt.date) -> bool:
+    if not zip_path.exists():
+        return True
+    age_seconds = time.time() - zip_path.stat().st_mtime
+    if age_seconds > MAX_AGE.total_seconds():
+        return True
+    info = read_feed_info(zip_path)
+    end_str = info.get("feed_end_date", "")
+    if end_str:
+        try:
+            end_date = dt.datetime.strptime(end_str, "%Y%m%d").date()
+            if today > end_date:
+                return True
+        except ValueError:
+            pass
+    return False
+
+
+def ensure_feed(
+    cache_dir: Path,
+    *,
+    refresh: bool = False,
+    today: dt.date | None = None,
+    feed_url: str = FEED_URL,
+) -> Path:
+    """Returns path to a usable GTFS.zip, downloading if missing/stale or refresh=True."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    zip_path = cache_dir / "GTFS.zip"
+    check_date = today or dt.date.today()
+
+    if not refresh and not is_feed_stale(zip_path, check_date):
+        return zip_path
+
+    logger.info("Downloading ETS GTFS feed from %s", feed_url)
+    tmp_path = cache_dir / "GTFS.zip.part"
+    try:
+        with requests.get(feed_url, stream=True, timeout=120) as resp:
+            resp.raise_for_status()
+            with open(tmp_path, "wb") as f:
+                for chunk in resp.iter_content(chunk_size=1 << 20):
+                    if chunk:
+                        f.write(chunk)
+        # Validate zip archive before atomically swapping into place
+        with zipfile.ZipFile(tmp_path) as zf:
+            if "routes.txt" not in zf.namelist():
+                raise zipfile.BadZipFile("Missing routes.txt in GTFS zip")
+        os.replace(tmp_path, zip_path)
+    except (requests.RequestException, zipfile.BadZipFile, OSError) as exc:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        if zip_path.exists():
+            logger.warning("GTFS download failed (%s); falling back to cached zip.", exc)
+            return zip_path
+        raise GTFSError(
+            f"Could not download ETS GTFS feed and no cached copy exists: {exc}"
+        ) from exc
+
+    return zip_path
+
+
+def _strip_route_prefix(headsign: str, route: str) -> str:
+    """'7 West Edm Mall' -> 'West Edm Mall' for route '7'."""
+    parts = headsign.split(maxsplit=1)
+    if len(parts) == 2 and parts[0].lstrip("0") == route:
+        return parts[1]
+    return headsign
+
+
+def _drop_contained(patterns: list[tuple[str, ...]]) -> list[tuple[str, ...]]:
+    """Removes short-turn patterns that are a contiguous slice of a longer pattern."""
+    by_len = sorted(set(patterns), key=len, reverse=True)
+    kept: list[tuple[str, ...]] = []
+    kept_strings: list[str] = []
+    for seq in by_len:
+        marker = "|" + "|".join(seq) + "|"
+        if not any(marker in existing for existing in kept_strings):
+            kept.append(seq)
+            kept_strings.append(marker)
+    return kept
+
+
+def build_patterns_data(zip_path: Path) -> dict:
+    """Streaming pass over GTFS.zip extracting distinct bus stop sequences per (route, dir)."""
+    with zipfile.ZipFile(zip_path) as zf:
+        bus_routes: dict[str, str] = {}
+        for r in _read_table(zf, "routes.txt"):
+            if _clean(r.get("route_type")) == BUS_ROUTE_TYPE:
+                short_name = _clean(r.get("route_short_name")).lstrip("0") or "0"
+                bus_routes[_clean(r.get("route_id"))] = short_name
+
+        stop_names = {
+            _clean(s.get("stop_id")): _clean(s.get("stop_name"))
+            for s in _read_table(zf, "stops.txt")
+        }
+
+        trip_key: dict[str, tuple[str, str]] = {}
+        headsigns: dict[tuple[str, str], Counter[str]] = defaultdict(Counter)
+        for t in _read_table(zf, "trips.txt"):
+            route = bus_routes.get(_clean(t.get("route_id")))
+            if route is None:
+                continue
+            key = (route, _clean(t.get("direction_id")))
+            trip_id = _clean(t.get("trip_id"))
+            trip_key[trip_id] = key
+            headsigns[key][_clean(t.get("trip_headsign"))] += 1
+
+        patterns: dict[tuple[str, str], set[tuple[str, ...]]] = defaultdict(set)
+
+        def flush(tid: str | None, rows: list[tuple[int, str]]) -> None:
+            if tid and tid in trip_key and rows:
+                rows.sort()
+                patterns[trip_key[tid]].add(tuple(stop_id for _, stop_id in rows))
+
+        current: str | None = None
+        rows: list[tuple[int, str]] = []
+        for st in _read_table(zf, "stop_times.txt"):
+            tid = _clean(st.get("trip_id"))
+            if tid != current:
+                flush(current, rows)
+                current, rows = tid, []
+            if tid in trip_key:
+                rows.append((int(_clean(st.get("stop_sequence"))), _clean(st.get("stop_id"))))
+        flush(current, rows)
+
+    trips_out: list[dict] = []
+    for (route, dir_id), seqs in sorted(patterns.items()):
+        headsign = headsigns[(route, dir_id)].most_common(1)[0][0]
+        direction = _strip_route_prefix(headsign, route)
+        named_seqs = [tuple(stop_names.get(s, s) for s in seq) for seq in seqs]
+        norm_to_named: dict[tuple[str, ...], tuple[str, ...]] = {}
+        for named in named_seqs:
+            norm = tuple(normalize_stop_name(x) for x in named)
+            norm_to_named.setdefault(norm, named)
+        for norm in _drop_contained(list(norm_to_named)):
+            trips_out.append(
+                {"route": route, "dir": direction, "stops": list(norm_to_named[norm])}
+            )
+
+    info = read_feed_info(zip_path)
+    return {
+        "feed_version": info.get("feed_version", ""),
+        "feed_start_date": info.get("feed_start_date", ""),
+        "feed_end_date": info.get("feed_end_date", ""),
+        "built_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "trips": trips_out,
+    }
+
+
+def load_all_patterns(
+    cache_dir: Path,
+    *,
+    refresh: bool = False,
+    today: dt.date | None = None,
+    feed_url: str = FEED_URL,
+) -> tuple[list[RoutePattern], dict]:
+    """Loads cached bus patterns (rebuilding if GTFS feed version changed) + hardcoded LRT lines."""
+    zip_path = ensure_feed(cache_dir, refresh=refresh, today=today, feed_url=feed_url)
+    info = read_feed_info(zip_path)
+    version = info.get("feed_version", "")
+    patterns_path = cache_dir / "bus_patterns.json"
+
+    data: dict | None = None
+    if patterns_path.exists():
+        try:
+            with open(patterns_path, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            data = None
+
+    if not data or data.get("feed_version") != version:
+        logger.info("Building bus_patterns.json for GTFS feed version %s", version)
+        data = build_patterns_data(zip_path)
+        tmp_json = cache_dir / "bus_patterns.json.part"
+        with open(tmp_json, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(tmp_json, patterns_path)
+
+    patterns = [
+        RoutePattern.create(t["route"], t["dir"], t["stops"], is_lrt=False)
+        for t in data.get("trips", [])
+    ]
+    patterns.extend(build_lrt_patterns())
+    return patterns, data
+
+
+def get_cache_status(cache_dir: Path, today: dt.date | None = None) -> GTFSCacheStatus:
+    """Inspects GTFS cache files without triggering network calls."""
+    zip_path = cache_dir / "GTFS.zip"
+    patterns_path = cache_dir / "bus_patterns.json"
+    check_date = today or dt.date.today()
+
+    has_zip = zip_path.exists()
+    has_patterns = patterns_path.exists()
+    info = read_feed_info(zip_path) if has_zip else {}
+    age_days = (
+        round((time.time() - zip_path.stat().st_mtime) / 86400.0, 2) if has_zip else None
+    )
+
+    pattern_count = 0
+    feed_version = info.get("feed_version") or None
+    if has_patterns:
+        try:
+            with open(patterns_path, encoding="utf-8") as f:
+                pdata = json.load(f)
+            pattern_count = len(pdata.get("trips", []))
+            if not feed_version:
+                feed_version = pdata.get("feed_version") or None
+        except (OSError, ValueError):
+            has_patterns = False
+
+    return GTFSCacheStatus(
+        has_zip=has_zip,
+        has_patterns=has_patterns,
+        feed_version=feed_version,
+        feed_start_date=info.get("feed_start_date") or None,
+        feed_end_date=info.get("feed_end_date") or None,
+        age_days=age_days,
+        is_stale=is_feed_stale(zip_path, check_date),
+        pattern_count=pattern_count,
+    )

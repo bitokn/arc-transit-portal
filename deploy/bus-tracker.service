@@ -1,0 +1,25 @@
+[Unit]
+Description=Arc Transit Portal (bus-tracking-app-silver-guacamole)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=busbot
+Group=busbot
+WorkingDirectory=/opt/bus-tracker
+Environment=TZ=America/Edmonton
+EnvironmentFile=/opt/bus-tracker/.env
+ExecStart=/opt/bus-tracker/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8080 --workers 1 --proxy-headers --forwarded-allow-ips=127.0.0.1
+Restart=always
+RestartSec=5
+MemoryMax=300M
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/bus-tracker/data
+
+[Install]
+WantedBy=multi-user.target

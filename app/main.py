@@ -1,0 +1,575 @@
+"""FastAPI application for the private Edmonton Arc Transit Portal."""
+
+from __future__ import annotations
+
+import csv
+import datetime as dt
+import io
+import logging
+from pathlib import Path
+from typing import Any
+
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
+from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from app.auth import AuthManager
+from app.calendar_render import build_month_calendar_payload, render_calendar_png
+from app.config import Settings, load_settings
+from app.db import Database
+from app.gtfs import GTFSError, get_cache_status, load_all_patterns
+from app.legacy_import import (
+    import_corrections_csv,
+    import_legacy_bundle_json,
+    import_legacy_month_csv,
+)
+from app.sync_service import (
+    check_myarc_cooldown,
+    clear_myarc_cooldown,
+    compute_default_fetch_range,
+    format_ride_line,
+    ingest_arc_csv,
+    run_arc_fetch_sync,
+)
+
+logger = logging.getLogger(__name__)
+STATIC_DIR = Path(__file__).parent / "static"
+
+
+class FetchSyncRequest(BaseModel):
+    date_from: str | None = None
+    date_to: str | None = None
+    refresh_gtfs: bool = False
+    auto_pick_first: bool = False
+    allow_time_shift: bool = False
+
+
+class DisambiguateRequest(BaseModel):
+    route: str
+    direction: str
+
+
+class RidePatchRequest(BaseModel):
+    route: str | None = None
+    direction: str | None = None
+    entry_stop: str | None = None
+    exit_stop: str | None = None
+    start_time: str | None = None
+    end_time: str | None = None
+    note: str | None = None
+    status: str | None = None
+
+
+class DeleteRideRequest(BaseModel):
+    note: str = ""
+
+
+def _parse_optional_date(raw: str | None) -> dt.date | None:
+    if not raw or not raw.strip():
+        return None
+    try:
+        return dt.date.fromisoformat(raw.strip())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid date '{raw}'. Use YYYY-MM-DD.") from exc
+
+
+def _rides_to_csv_bytes(rides: list[dict[str, Any]]) -> bytes:
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(
+        [
+            "Route",
+            "Direction",
+            "Entry Stop",
+            "Exit Stop",
+            "Start Time",
+            "End Time",
+            "Duration",
+            "Is Guessed",
+            "Status",
+            "Note",
+        ]
+    )
+    for r in rides:
+        dur = (
+            str(dt.timedelta(seconds=r["duration_seconds"]))
+            if r.get("duration_seconds") is not None
+            else "Unknown"
+        )
+        writer.writerow(
+            [
+                r.get("route") or "Unknown Route",
+                r.get("direction") or "Unknown Dir",
+                r["entry_stop"],
+                r.get("exit_stop") or "Unknown",
+                r["start_time"],
+                r.get("end_time") or "Unknown",
+                dur,
+                "True" if r["is_guessed"] else "False",
+                r["status"],
+                r.get("note", ""),
+            ]
+        )
+    return buf.getvalue().encode("utf-8")
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    cfg = settings or load_settings()
+    db = Database(cfg.db_path)
+    auth = AuthManager(cfg, db)
+
+    app = FastAPI(
+        title="Arc Transit Portal",
+        description="Private Edmonton Arc Card & ETS GTFS trip reconstruction portal",
+        version="1.0.0",
+    )
+    app.state.settings = cfg
+    app.state.db = db
+    app.state.auth = auth
+
+    if STATIC_DIR.exists():
+        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    def current_user(request: Request) -> dict[str, Any]:
+        return auth.require_user(request)
+
+    # --- Health & Root ---
+
+    @app.get("/health")
+    def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.get("/", response_class=HTMLResponse)
+    def index() -> HTMLResponse:
+        index_path = STATIC_DIR / "index.html"
+        return HTMLResponse(index_path.read_text(encoding="utf-8"))
+
+    # --- Auth ---
+
+    @app.get("/api/me")
+    def api_me(request: Request) -> dict[str, Any]:
+        user = auth.get_current_user(request)
+        return {
+            "authenticated": user is not None,
+            "user": (
+                {
+                    "id": user["id"],
+                    "email": user["email"],
+                    "display_name": user["display_name"],
+                }
+                if user
+                else None
+            ),
+            "google_oauth_configured": cfg.google_oauth_configured,
+            "dev_auth_enabled": cfg.allow_dev_auth,
+            "myarc_configured": bool(cfg.myarc_email and cfg.myarc_password),
+            "local_tz": cfg.local_tz_name,
+        }
+
+    @app.get("/auth/login")
+    def auth_login() -> Response:
+        resp = RedirectResponse(url="/", status_code=302)
+        target_url = auth.build_google_login_redirect(resp)
+        resp.headers["location"] = target_url
+        return resp
+
+    @app.get("/auth/callback")
+    async def auth_callback(
+        request: Request,
+        code: str | None = None,
+        state: str | None = None,
+        error: str | None = None,
+    ) -> Response:
+        if error:
+            return HTMLResponse(
+                f"<h1>Sign-in cancelled</h1><p>Google returned: {error}</p><p><a href='/'>Back to portal</a></p>",
+                status_code=400,
+            )
+        if not code or not state:
+            raise HTTPException(status_code=400, detail="Missing code or state parameter.")
+
+        try:
+            user = await auth.complete_google_callback(request, code, state)
+        except HTTPException as exc:
+            if exc.status_code == 403:
+                return HTMLResponse(
+                    f"<h1>Access Restricted</h1><p>{exc.detail}</p><p><a href='/'>Back</a></p>",
+                    status_code=403,
+                )
+            raise
+
+        resp = RedirectResponse(url="/", status_code=302)
+        auth.set_session_cookie(resp, user)
+        return resp
+
+    @app.post("/auth/dev-login")
+    def auth_dev_login(response: Response) -> dict[str, Any]:
+        if not cfg.allow_dev_auth:
+            raise HTTPException(status_code=403, detail="Dev auth is disabled.")
+        user = db.upsert_user(cfg.dev_auth_email, display_name="Local Owner")
+        auth.set_session_cookie(response, user)
+        return {"ok": True, "email": user["email"]}
+
+    @app.post("/auth/logout")
+    def auth_logout(response: Response) -> dict[str, bool]:
+        auth.clear_session_cookie(response)
+        return {"ok": True}
+
+    # --- Dashboard Overview / Status ---
+
+    @app.get("/api/overview")
+    def api_overview(user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
+        today = cfg.today_local()
+        default_from, default_to = compute_default_fetch_range(db, user["id"], today)
+        cooldown = check_myarc_cooldown(db)
+        gtfs_status = get_cache_status(cfg.gtfs_cache_dir, today)
+        return {
+            "today": today.isoformat(),
+            "local_tz": cfg.local_tz_name,
+            "default_fetch_from": default_from.isoformat(),
+            "default_fetch_to": default_to.isoformat(),
+            "myarc_configured": bool(cfg.myarc_email and cfg.myarc_password),
+            "myarc_cooldown_until": cooldown.isoformat() if cooldown else None,
+            "stats": db.get_summary_stats(user["id"]),
+            "months": db.list_months(user["id"]),
+            "gtfs": {
+                "has_zip": gtfs_status.has_zip,
+                "has_patterns": gtfs_status.has_patterns,
+                "feed_version": gtfs_status.feed_version,
+                "feed_start_date": gtfs_status.feed_start_date,
+                "feed_end_date": gtfs_status.feed_end_date,
+                "age_days": gtfs_status.age_days,
+                "is_stale": gtfs_status.is_stale,
+                "pattern_count": gtfs_status.pattern_count,
+            },
+        }
+
+    # --- Sync ('transit' runs) ---
+
+    @app.post("/api/sync/fetch")
+    def api_sync_fetch(
+        body: FetchSyncRequest,
+        user: dict[str, Any] = Depends(current_user),
+    ) -> dict[str, Any]:
+        date_from = _parse_optional_date(body.date_from)
+        date_to = _parse_optional_date(body.date_to)
+        try:
+            run = run_arc_fetch_sync(
+                db,
+                cfg,
+                user["id"],
+                date_from=date_from,
+                date_to=date_to,
+                refresh_gtfs=body.refresh_gtfs,
+                auto_pick_first=body.auto_pick_first,
+                allow_time_shift=body.allow_time_shift,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"run": run}
+
+    @app.post("/api/sync/upload")
+    async def api_sync_upload(
+        file: UploadFile = File(...),
+        refresh_gtfs: bool = Form(False),
+        auto_pick_first: bool = Form(False),
+        allow_time_shift: bool = Form(False),
+        user: dict[str, Any] = Depends(current_user),
+    ) -> dict[str, Any]:
+        content = await file.read()
+        if not content:
+            raise HTTPException(status_code=400, detail="Uploaded CSV file is empty.")
+        run = ingest_arc_csv(
+            db,
+            cfg,
+            user["id"],
+            content,
+            trigger_type="arc_upload",
+            source_name=file.filename or "uploaded_arc.csv",
+            refresh_gtfs=refresh_gtfs,
+            auto_pick_first=auto_pick_first,
+            allow_time_shift=allow_time_shift,
+        )
+        return {"run": run}
+
+    @app.post("/api/sync/reset-cooldown")
+    def api_reset_cooldown(user: dict[str, Any] = Depends(current_user)) -> dict[str, bool]:
+        clear_myarc_cooldown(db)
+        return {"ok": True}
+
+    @app.get("/api/runs")
+    def api_runs(
+        limit: int = Query(15, ge=1, le=100),
+        user: dict[str, Any] = Depends(current_user),
+    ) -> dict[str, Any]:
+        return {"runs": db.list_sync_runs(user["id"], limit=limit)}
+
+    # --- Queue & Rides ---
+
+    @app.get("/api/queue")
+    def api_queue(user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
+        return {"rides": db.list_queue_rides(user["id"])}
+
+    @app.get("/api/rides")
+    def api_rides(
+        month: str | None = Query(None, pattern=r"^\d{4}-\d{2}$"),
+        status_filter: str | None = Query(None, alias="status"),
+        include_deleted: bool = Query(False),
+        user: dict[str, Any] = Depends(current_user),
+    ) -> dict[str, Any]:
+        rides = db.list_rides(
+            user["id"],
+            month=month,
+            status=status_filter,
+            include_deleted=include_deleted,
+            order_desc=False,
+        )
+        return {"rides": rides, "count": len(rides)}
+
+    @app.get("/api/rides/text")
+    def api_rides_text(
+        month: str | None = Query(None, pattern=r"^\d{4}-\d{2}$"),
+        user: dict[str, Any] = Depends(current_user),
+    ) -> Response:
+        rides = db.list_rides(user["id"], month=month, include_deleted=False, order_desc=False)
+        text = "\n".join(format_ride_line(r) for r in rides) + ("\n" if rides else "")
+        return Response(content=text, media_type="text/plain; charset=utf-8")
+
+    @app.post("/api/rides/{ride_id}/disambiguate")
+    def api_disambiguate(
+        ride_id: int,
+        body: DisambiguateRequest,
+        user: dict[str, Any] = Depends(current_user),
+    ) -> dict[str, Any]:
+        updated = db.update_ride(
+            user["id"],
+            ride_id,
+            route=body.route.strip(),
+            direction=body.direction.strip(),
+            status="confirmed",
+            clear_candidates=True,
+            clear_review_reason=True,
+            mark_manual=True,
+        )
+        if not updated:
+            raise HTTPException(status_code=404, detail="Ride not found.")
+        return {"ride": updated}
+
+    @app.post("/api/rides/{ride_id}/apply-suggestion")
+    def api_apply_suggestion(
+        ride_id: int,
+        user: dict[str, Any] = Depends(current_user),
+    ) -> dict[str, Any]:
+        ride = db.get_ride(user["id"], ride_id)
+        if not ride:
+            raise HTTPException(status_code=404, detail="Ride not found.")
+        sugg = ride.get("suggested_exit")
+        if not sugg:
+            raise HTTPException(status_code=400, detail="No exit suggestion available for this ride.")
+        updated = db.update_ride(
+            user["id"],
+            ride_id,
+            route=sugg["route"],
+            direction=sugg["direction"],
+            exit_stop=sugg["exit_stop"],
+            end_time=sugg["end_time"],
+            is_guessed=True,
+            status="confirmed",
+            clear_candidates=True,
+            clear_review_reason=True,
+            mark_manual=True,
+        )
+        return {"ride": updated}
+
+    @app.patch("/api/rides/{ride_id}")
+    def api_patch_ride(
+        ride_id: int,
+        body: RidePatchRequest,
+        user: dict[str, Any] = Depends(current_user),
+    ) -> dict[str, Any]:
+        valid_statuses = {None, "confirmed", "needs_disambiguation", "needs_review", "incomplete", "deleted"}
+        if body.status not in valid_statuses:
+            raise HTTPException(status_code=400, detail=f"Invalid status '{body.status}'.")
+
+        for field_name, val in (("start_time", body.start_time), ("end_time", body.end_time)):
+            if val:
+                try:
+                    dt.datetime.fromisoformat(val)
+                except ValueError as exc:
+                    raise HTTPException(
+                        status_code=400, detail=f"Invalid {field_name}: '{val}'"
+                    ) from exc
+
+        updated = db.update_ride(
+            user["id"],
+            ride_id,
+            route=body.route.strip() if body.route is not None else None,
+            direction=body.direction.strip() if body.direction is not None else None,
+            entry_stop=body.entry_stop.strip() if body.entry_stop is not None else None,
+            exit_stop=body.exit_stop.strip() if body.exit_stop is not None else None,
+            start_time=body.start_time,
+            end_time=body.end_time,
+            note=body.note,
+            status=body.status or "confirmed",
+            clear_candidates=(body.status in {None, "confirmed"}),
+            clear_review_reason=(body.status in {None, "confirmed"}),
+            mark_manual=True,
+        )
+        if not updated:
+            raise HTTPException(status_code=404, detail="Ride not found.")
+        return {"ride": updated}
+
+    @app.delete("/api/rides/{ride_id}")
+    def api_delete_ride(
+        ride_id: int,
+        note: str = Query(""),
+        user: dict[str, Any] = Depends(current_user),
+    ) -> dict[str, Any]:
+        updated = db.soft_delete_ride(user["id"], ride_id, note=note)
+        if not updated:
+            raise HTTPException(status_code=404, detail="Ride not found.")
+        return {"ride": updated}
+
+    @app.post("/api/rides/{ride_id}/restore")
+    def api_restore_ride(
+        ride_id: int,
+        user: dict[str, Any] = Depends(current_user),
+    ) -> dict[str, Any]:
+        ride = db.get_ride(user["id"], ride_id)
+        if not ride:
+            raise HTTPException(status_code=404, detail="Ride not found.")
+        restored_status = "confirmed" if ride.get("route") else "needs_review"
+        updated = db.update_ride(
+            user["id"],
+            ride_id,
+            status=restored_status,
+            mark_manual=True,
+        )
+        return {"ride": updated}
+
+    # --- Calendar & Exports ---
+
+    @app.get("/api/calendar/{year}/{month}")
+    def api_calendar(
+        year: int,
+        month: int,
+        user: dict[str, Any] = Depends(current_user),
+    ) -> dict[str, Any]:
+        if not (1 <= month <= 12) or not (2000 <= year <= 2100):
+            raise HTTPException(status_code=400, detail="Invalid year or month.")
+        return build_month_calendar_payload(db, user["id"], year, month)
+
+    @app.get("/api/export/png/{year}/{month}")
+    def api_export_png(
+        year: int,
+        month: int,
+        user: dict[str, Any] = Depends(current_user),
+    ) -> Response:
+        if not (1 <= month <= 12) or not (2000 <= year <= 2100):
+            raise HTTPException(status_code=400, detail="Invalid year or month.")
+        payload = build_month_calendar_payload(db, user["id"], year, month)
+        png_bytes = render_calendar_png(payload)
+        filename = f"{year:04d}_{month:02d}.png"
+        return Response(
+            content=png_bytes,
+            media_type="image/png",
+            headers={"Content-Disposition": f'inline; filename="{filename}"'},
+        )
+
+    @app.get("/api/export/csv")
+    def api_export_csv(
+        month: str | None = Query(None, pattern=r"^\d{4}-\d{2}$"),
+        user: dict[str, Any] = Depends(current_user),
+    ) -> StreamingResponse:
+        rides = db.list_rides(user["id"], month=month, include_deleted=False, order_desc=False)
+        csv_bytes = _rides_to_csv_bytes(rides)
+        fname = f"{month.replace('-', '_')}.csv" if month else "all_transit_rides.csv"
+        return StreamingResponse(
+            io.BytesIO(csv_bytes),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+        )
+
+    # --- GTFS Cache ---
+
+    @app.get("/api/gtfs/status")
+    def api_gtfs_status(user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
+        s = get_cache_status(cfg.gtfs_cache_dir, cfg.today_local())
+        return {
+            "has_zip": s.has_zip,
+            "has_patterns": s.has_patterns,
+            "feed_version": s.feed_version,
+            "feed_start_date": s.feed_start_date,
+            "feed_end_date": s.feed_end_date,
+            "age_days": s.age_days,
+            "is_stale": s.is_stale,
+            "pattern_count": s.pattern_count,
+        }
+
+    @app.post("/api/gtfs/refresh")
+    def api_gtfs_refresh(user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
+        try:
+            patterns, meta = load_all_patterns(
+                cfg.gtfs_cache_dir, refresh=True, today=cfg.today_local()
+            )
+        except GTFSError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        return {
+            "ok": True,
+            "feed_version": meta.get("feed_version"),
+            "feed_end_date": meta.get("feed_end_date"),
+            "pattern_count": len(patterns),
+        }
+
+    # --- Legacy Importer ---
+
+    @app.post("/api/import/legacy")
+    async def api_import_legacy(
+        file: UploadFile = File(...),
+        kind: str = Form("auto"),
+        user: dict[str, Any] = Depends(current_user),
+    ) -> dict[str, Any]:
+        content = await file.read()
+        if not content:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+        fname = (file.filename or "").lower()
+
+        run_id = db.create_sync_run(
+            user["id"],
+            trigger_type="legacy_import",
+            source_name=file.filename or "legacy_upload",
+        )
+        try:
+            if kind == "json" or (kind == "auto" and fname.endswith(".json")):
+                stats = import_legacy_bundle_json(db, user["id"], content)
+            elif kind == "corrections" or (kind == "auto" and "correction" in fname):
+                stats = import_corrections_csv(db, user["id"], content)
+            else:
+                stats = import_legacy_month_csv(db, user["id"], content)
+
+            summary = (
+                f"Legacy import ({file.filename}): {stats.imported} imported, "
+                f"{stats.skipped_duplicates} duplicates skipped, "
+                f"{stats.flagged_incomplete} incomplete, {stats.flagged_review} need review"
+                + (f", {stats.corrections_applied} corrections applied" if stats.corrections_applied else "")
+            )
+            run = db.finish_sync_run(
+                run_id,
+                status="ok",
+                added_count=stats.imported,
+                skipped_count=stats.skipped_duplicates,
+                review_count=stats.flagged_incomplete + stats.flagged_review,
+                summary_text=summary,
+            )
+            return {"stats": stats.to_dict(), "run": run}
+        except Exception as exc:
+            db.finish_sync_run(
+                run_id, status="error", summary_text=f"Import failed: {exc}", error_message=str(exc)
+            )
+            raise HTTPException(status_code=400, detail=f"Legacy import failed: {exc}") from exc
+
+    return app
+
+
+app = create_app()

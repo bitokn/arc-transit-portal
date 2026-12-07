@@ -1,0 +1,7 @@
+# Optional Caddy reverse proxy config (automatic HTTPS via Let's Encrypt).
+# Requires DNS A record pointing to the VM's IP and GCP firewall allowing TCP 80 & 443.
+# Replace transit.yourdomain.com with your domain.
+
+transit.yourdomain.com {
+    reverse_proxy 127.0.0.1:8080
+}

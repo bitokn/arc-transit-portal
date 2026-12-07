@@ -1,0 +1,501 @@
+"""Core 'transit' sync orchestration: tap pairing, +1h shift detection, matching, and DB upsert."""
+
+from __future__ import annotations
+
+import datetime as dt
+import logging
+from dataclasses import dataclass
+from typing import Any
+
+from app.analyzer import HistoricalAnalyzer
+from app.arc_client import ArcAuthError, ArcFetchError, RawTap, fetch_arc_export, parse_arc_csv_bytes
+from app.config import Settings
+from app.db import Database, make_raw_tap_key
+from app.gtfs import load_all_patterns
+from app.transit import (
+    RoutePattern,
+    find_matching_routes,
+    is_suspicious_stop,
+    normalize_stop_name,
+)
+
+logger = logging.getLogger(__name__)
+
+FETCH_MARGIN = dt.timedelta(days=1)
+MAX_NORMAL_RIDE_SECONDS = 3 * 3600
+LOCKOUT_KV_KEY = "myarc_auth_cooldown_until"
+
+
+@dataclass
+class PairedTap:
+    entry: RawTap
+    exit: RawTap | None
+    is_missing_fare: bool = False
+
+
+def pair_taps(taps: list[RawTap]) -> tuple[list[PairedTap], list[str]]:
+    """Pairs reverse-chronological Arc taps into chronological (oldest-first) rides.
+
+    Preserves midnight-crossing trips naturally because each tap carries its own
+    full date + time and pairing matches exit -> preceding entry.
+    """
+    paired_rev: list[PairedTap] = []
+    warnings: list[str] = []
+    pending_exit: RawTap | None = None
+
+    for tap in taps:
+        if tap.tap_type in {"exit", "missing"}:
+            if pending_exit is not None:
+                warnings.append(
+                    f"Skipped unpaired exit tap at {pending_exit.timestamp:%Y-%m-%d %H:%M} ({pending_exit.location})"
+                )
+            pending_exit = tap
+        elif tap.tap_type == "entry":
+            if pending_exit is None:
+                paired_rev.append(PairedTap(entry=tap, exit=None, is_missing_fare=False))
+                continue
+
+            exit_tap = pending_exit
+            pending_exit = None
+
+            if exit_tap.tap_type == "missing":
+                paired_rev.append(PairedTap(entry=tap, exit=None, is_missing_fare=True))
+                continue
+
+            paired_rev.append(PairedTap(entry=tap, exit=exit_tap, is_missing_fare=False))
+
+    if pending_exit is not None:
+        warnings.append(
+            f"Skipped unpaired exit tap at {pending_exit.timestamp:%Y-%m-%d %H:%M} ({pending_exit.location})"
+        )
+
+    paired_rev.reverse()
+    return paired_rev, warnings
+
+
+def detect_time_shift(
+    paired: list[PairedTap], existing_rides: list[dict[str, Any]]
+) -> int | None:
+    """Detects myarc.ca's ±1 hour timezone export bug before writing shifted duplicates.
+
+    Returns +60 or -60 (minutes) if >= 2 incoming rides match existing rides with the
+    same normalized entry & exit stops shifted by exactly ±60 minutes (and 0 exact matches).
+    """
+    if not paired or not existing_rides:
+        return None
+
+    exact_hits = 0
+    shift_plus_60 = 0
+    shift_minus_60 = 0
+
+    existing_index: list[tuple[str, str, dt.datetime]] = []
+    for r in existing_rides:
+        if r.get("status") == "deleted":
+            continue
+        try:
+            sdt = dt.datetime.fromisoformat(r["raw_entry_time"])
+        except (ValueError, TypeError):
+            continue
+        existing_index.append(
+            (
+                normalize_stop_name(r["raw_entry_stop"]),
+                normalize_stop_name(r["raw_exit_stop"] or ""),
+                sdt,
+            )
+        )
+
+    for p in paired:
+        en = normalize_stop_name(p.entry.location)
+        ex = normalize_stop_name(p.exit.location) if p.exit else ""
+        t = p.entry.timestamp
+        for e_en, e_ex, e_t in existing_index:
+            if en == e_en and ex == e_ex:
+                delta_min = int(round((t - e_t).total_seconds() / 60.0))
+                if delta_min == 0:
+                    exact_hits += 1
+                elif delta_min == 60:
+                    shift_plus_60 += 1
+                elif delta_min == -60:
+                    shift_minus_60 += 1
+
+    if exact_hits == 0 and shift_plus_60 >= 2:
+        return 60
+    if exact_hits == 0 and shift_minus_60 >= 2:
+        return -60
+    return None
+
+
+def compute_default_fetch_range(
+    db: Database,
+    user_id: int,
+    today: dt.date,
+    date_from: dt.date | None = None,
+    date_to: dt.date | None = None,
+) -> tuple[dt.date, dt.date]:
+    """Defaults to (day before newest ride) through (tomorrow in America/Edmonton)."""
+    end = date_to or (today + FETCH_MARGIN)
+    if date_from is None:
+        latest = db.latest_ride_date(user_id)
+        if latest is None:
+            start = today - dt.timedelta(days=14)
+        else:
+            start = latest - FETCH_MARGIN
+    else:
+        start = date_from
+
+    if start > end:
+        raise ValueError(f"Start date {start} is after end date {end}.")
+    return start, end
+
+
+def check_myarc_cooldown(db: Database) -> dt.datetime | None:
+    """Returns cooldown expiry UTC datetime if myarc login is paused, else None."""
+    raw = db.get_kv(LOCKOUT_KV_KEY)
+    if not raw:
+        return None
+    try:
+        until = dt.datetime.fromisoformat(raw)
+    except ValueError:
+        db.delete_kv(LOCKOUT_KV_KEY)
+        return None
+    if dt.datetime.now(dt.timezone.utc) < until:
+        return until
+    db.delete_kv(LOCKOUT_KV_KEY)
+    return None
+
+
+def record_myarc_auth_failure(db: Database, cooldown_minutes: int) -> dt.datetime:
+    until = dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=cooldown_minutes)
+    db.set_kv(LOCKOUT_KV_KEY, until.isoformat(timespec="seconds"))
+    return until
+
+
+def clear_myarc_cooldown(db: Database) -> None:
+    db.delete_kv(LOCKOUT_KV_KEY)
+
+
+def format_ride_line(ride: dict[str, Any]) -> str:
+    """Formats a ride into the classic readable CLI text line."""
+    start = ride["start_time"][:16].replace("T", " ")
+    end = ride["end_time"][11:16] if ride.get("end_time") else "Unknown"
+    dur = (
+        str(dt.timedelta(seconds=ride["duration_seconds"]))
+        if ride.get("duration_seconds") is not None
+        else "Unknown"
+    )
+    route = ride.get("route") or "Unknown Route"
+    direction = ride.get("direction") or "Unknown Dir"
+    exit_stop = ride.get("exit_stop") or "Unknown"
+    tag = f" [{ride['status']}]" if ride["status"] != "confirmed" else ""
+    return f"{route} {direction}: {ride['entry_stop']} ({start}) -> {exit_stop} ({end}) [{dur}]{tag}"
+
+
+def ingest_arc_csv(
+    db: Database,
+    settings: Settings,
+    user_id: int,
+    csv_bytes: bytes,
+    *,
+    trigger_type: str,
+    source_name: str,
+    date_from: dt.date | None = None,
+    date_to: dt.date | None = None,
+    refresh_gtfs: bool = False,
+    auto_pick_first: bool = False,
+    allow_time_shift: bool = False,
+    patterns_override: list[RoutePattern] | None = None,
+) -> dict[str, Any]:
+    """Parses Arc CSV bytes, matches against GTFS+LRT, upserts into SQLite, and logs the run."""
+    run_id = db.create_sync_run(
+        user_id,
+        trigger_type=trigger_type,
+        date_from=date_from.isoformat() if date_from else None,
+        date_to=date_to.isoformat() if date_to else None,
+        source_name=source_name,
+    )
+
+    try:
+        if patterns_override is not None:
+            patterns = patterns_override
+        else:
+            patterns, _ = load_all_patterns(
+                settings.gtfs_cache_dir,
+                refresh=refresh_gtfs,
+                today=settings.today_local(),
+            )
+
+        taps = parse_arc_csv_bytes(csv_bytes)
+        paired, tap_warnings = pair_taps(taps)
+
+        if not paired:
+            summary = f"Export: {source_name}\nNo transit rides found in this export."
+            return db.finish_sync_run(
+                run_id,
+                status="ok",
+                summary_text=summary,
+            )
+
+        # Check for myarc ±1h shift bug against existing rides in the same window
+        min_date = min(p.entry.timestamp.date() for p in paired) - dt.timedelta(days=1)
+        max_date = max(p.entry.timestamp.date() for p in paired) + dt.timedelta(days=1)
+        window_rides = db.list_rides_in_date_window(user_id, min_date, max_date)
+        shift_minutes = detect_time_shift(paired, window_rides)
+        if shift_minutes is not None and not allow_time_shift:
+            sign = "+" if shift_minutes > 0 else ""
+            msg = (
+                f"Blocked sync: myarc.ca appears to have shifted tap timestamps by "
+                f"{sign}{shift_minutes} minutes compared to your saved history. "
+                f"No rides were written to prevent duplicates. Retry later or check 'Allow time shift'."
+            )
+            return db.finish_sync_run(
+                run_id,
+                status="warning",
+                summary_text=msg,
+                error_message=msg,
+            )
+
+        # Build historical analyzer from existing confirmed rides
+        all_existing = db.list_rides(user_id, include_deleted=False)
+        analyzer = HistoricalAnalyzer(all_existing)
+
+        added = 0
+        upgraded = 0
+        skipped = 0
+        disambiguate_count = 0
+        review_count = 0
+        log_lines: list[str] = [f"Source: {source_name}"]
+        if date_from and date_to:
+            log_lines.append(f"Date range: {date_from} through {date_to}")
+        log_lines.extend(f"Note: {w}" for w in tap_warnings)
+
+        with db.batch():
+            for p in paired:
+                entry_iso = p.entry.timestamp.isoformat(timespec="seconds")
+                exit_stop = p.exit.location if p.exit else None
+                exit_iso = p.exit.timestamp.isoformat(timespec="seconds") if p.exit else None
+                raw_key = make_raw_tap_key(p.entry.location, entry_iso, exit_stop, exit_iso)
+
+                # 1. Exact raw tap already recorded (confirmed, pending, edited, or soft-deleted)
+                existing = db.get_ride_by_raw_key(user_id, raw_key)
+                if existing is not None:
+                    skipped += 1
+                    continue
+
+                # 2. Check for an existing legacy/manually-edited ride at exact same start & end times
+                if exit_iso is not None:
+                    same_span = db.find_ride_by_entry_time_and_end_time(user_id, entry_iso, exit_iso)
+                    if same_span and (same_span["is_manually_edited"] or same_span["source"] == "legacy_import"):
+                        skipped += 1
+                        continue
+
+                # 3. Check if an incomplete (in-progress) ride can be upgraded in-place now that exit arrived
+                incomplete_match = None
+                if exit_iso is not None:
+                    incomplete_match = db.find_incomplete_ride_for_entry(
+                        user_id, p.entry.location, entry_iso
+                    )
+
+                # 4. Classify and match this ride
+                ride_data = _classify_paired_tap(
+                    p, patterns, analyzer, auto_pick_first=auto_pick_first, source=trigger_type
+                )
+
+                if incomplete_match is not None:
+                    saved = db.upgrade_incomplete_ride(user_id, incomplete_match["id"], ride_data)
+                    upgraded += 1
+                    log_lines.append(f"  [upgraded] {format_ride_line(saved)}")
+                else:
+                    saved = db.insert_ride(user_id, ride_data)
+                    added += 1
+                    log_lines.append(f"  [new]      {format_ride_line(saved)}")
+
+                if saved["status"] == "needs_disambiguation":
+                    disambiguate_count += 1
+                elif saved["status"] in {"needs_review", "incomplete"}:
+                    review_count += 1
+
+        headline = (
+            f"Summary: {added} new, {upgraded} upgraded, {skipped} already recorded"
+            + (f", {disambiguate_count} need route choice" if disambiguate_count else "")
+            + (f", {review_count} need review" if review_count else "")
+        )
+        log_lines.insert(1, headline)
+
+        return db.finish_sync_run(
+            run_id,
+            status="ok",
+            added_count=added,
+            upgraded_count=upgraded,
+            skipped_count=skipped,
+            disambiguate_count=disambiguate_count,
+            review_count=review_count,
+            summary_text="\n".join(log_lines),
+        )
+    except Exception as exc:
+        logger.exception("Sync run %s failed", run_id)
+        return db.finish_sync_run(
+            run_id,
+            status="error",
+            summary_text=f"Sync failed: {exc}",
+            error_message=str(exc),
+        )
+
+
+def _classify_paired_tap(
+    p: PairedTap,
+    patterns: list[RoutePattern],
+    analyzer: HistoricalAnalyzer,
+    *,
+    auto_pick_first: bool,
+    source: str,
+) -> dict[str, Any]:
+    entry_iso = p.entry.timestamp.isoformat(timespec="seconds")
+    base = {
+        "raw_entry_stop": p.entry.location,
+        "raw_entry_time": entry_iso,
+        "raw_exit_stop": p.exit.location if p.exit else None,
+        "raw_exit_time": p.exit.timestamp.isoformat(timespec="seconds") if p.exit else None,
+        "service_type": p.entry.service_type,
+        "entry_stop": p.entry.location,
+        "exit_stop": p.exit.location if p.exit else None,
+        "start_time": entry_iso,
+        "end_time": p.exit.timestamp.isoformat(timespec="seconds") if p.exit else None,
+        "duration_seconds": None,
+        "is_guessed": False,
+        "route": None,
+        "direction": None,
+        "candidate_routes": [],
+        "suggested_exit": None,
+        "review_reason": None,
+        "note": "",
+        "is_manually_edited": False,
+        "source": source,
+    }
+
+    # Case A: Missing exit tap (or Arc "missing tap" fare)
+    if p.exit is None:
+        suggestion = analyzer.suggest_exit(p.entry.location, p.entry.timestamp)
+        base["status"] = "incomplete"
+        base["review_reason"] = "missing_tap_fare" if p.is_missing_fare else "missing_exit_tap"
+        base["suggested_exit"] = suggestion
+        return base
+
+    duration_sec = int((p.exit.timestamp - p.entry.timestamp).total_seconds())
+    base["duration_seconds"] = duration_sec
+
+    # Case B: Broken Arc terminal GPS / impossible ride checks
+    if is_suspicious_stop(p.entry.location) or is_suspicious_stop(p.exit.location):
+        base["status"] = "needs_review"
+        base["review_reason"] = "suspicious_stop"
+        return base
+
+    if normalize_stop_name(p.entry.location) == normalize_stop_name(p.exit.location):
+        base["status"] = "needs_review"
+        base["review_reason"] = "same_entry_exit"
+        return base
+
+    if duration_sec < 0 or duration_sec > MAX_NORMAL_RIDE_SECONDS:
+        base["status"] = "needs_review"
+        base["review_reason"] = "unusual_duration"
+        return base
+
+    # Case C: Match against GTFS bus patterns + LRT lines
+    candidates = find_matching_routes(
+        p.entry.location,
+        p.exit.location,
+        patterns,
+        is_lrt=p.entry.is_lrt if p.entry.service_type else None,
+    )
+
+    if len(candidates) == 1:
+        route, direction = candidates[0]
+        base["route"] = route
+        base["direction"] = direction
+        base["status"] = "confirmed"
+        return base
+
+    if len(candidates) > 1:
+        ranked = analyzer.rank_candidates(
+            p.entry.location, p.exit.location, p.entry.timestamp, candidates
+        )
+        if auto_pick_first:
+            base["route"] = ranked[0]["route"]
+            base["direction"] = ranked[0]["direction"]
+            base["status"] = "confirmed"
+            return base
+        base["status"] = "needs_disambiguation"
+        base["candidate_routes"] = ranked
+        base["review_reason"] = "multiple_routes"
+        return base
+
+    # Case D: Zero matching routes
+    base["status"] = "needs_review"
+    base["review_reason"] = "no_matching_route"
+    return base
+
+
+def run_arc_fetch_sync(
+    db: Database,
+    settings: Settings,
+    user_id: int,
+    *,
+    date_from: dt.date | None = None,
+    date_to: dt.date | None = None,
+    refresh_gtfs: bool = False,
+    auto_pick_first: bool = False,
+    allow_time_shift: bool = False,
+) -> dict[str, Any]:
+    """Full 'transit' fetch: checks cooldown, downloads from myarc.ca, and ingests into SQLite."""
+    cooldown_until = check_myarc_cooldown(db)
+    if cooldown_until is not None:
+        msg = (
+            f"myarc.ca login is paused until {cooldown_until.isoformat()} due to a recent "
+            f"rejected login (prevents account lockout). Upload a CSV manually or reset cooldown once credentials are verified."
+        )
+        run_id = db.create_sync_run(user_id, trigger_type="arc_fetch")
+        return db.finish_sync_run(run_id, status="error", summary_text=msg, error_message=msg)
+
+    start, end = compute_default_fetch_range(
+        db, user_id, settings.today_local(), date_from=date_from, date_to=date_to
+    )
+
+    try:
+        filename, csv_bytes = fetch_arc_export(
+            settings.myarc_email, settings.myarc_password, start, end
+        )
+        clear_myarc_cooldown(db)
+    except ArcAuthError as exc:
+        record_myarc_auth_failure(db, settings.myarc_lockout_cooldown_minutes)
+        run_id = db.create_sync_run(
+            user_id,
+            trigger_type="arc_fetch",
+            date_from=start.isoformat(),
+            date_to=end.isoformat(),
+        )
+        return db.finish_sync_run(
+            run_id, status="error", summary_text=str(exc), error_message=str(exc)
+        )
+    except ArcFetchError as exc:
+        run_id = db.create_sync_run(
+            user_id,
+            trigger_type="arc_fetch",
+            date_from=start.isoformat(),
+            date_to=end.isoformat(),
+        )
+        return db.finish_sync_run(
+            run_id, status="error", summary_text=str(exc), error_message=str(exc)
+        )
+
+    return ingest_arc_csv(
+        db,
+        settings,
+        user_id,
+        csv_bytes,
+        trigger_type="arc_fetch",
+        source_name=filename,
+        date_from=start,
+        date_to=end,
+        refresh_gtfs=refresh_gtfs,
+        auto_pick_first=auto_pick_first,
+        allow_time_shift=allow_time_shift,
+    )

@@ -1,0 +1,315 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Arc Transit Portal — Edmonton Trip Tracker</title>
+  <meta name="description" content="Private portal for syncing Edmonton Arc Card trips, disambiguating ETS routes, and viewing monthly commute calendars." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div id="loading-screen" class="center-shell">
+    <div class="auth-card">
+      <div class="brand-mark" aria-hidden="true">ETS</div>
+      <h1>Arc Transit Portal</h1>
+      <p class="muted">Checking session…</p>
+    </div>
+  </div>
+
+  <!-- Signed-out Gate -->
+  <main id="login-screen" class="center-shell hidden">
+    <section class="auth-card">
+      <div class="brand-mark" aria-hidden="true">ETS</div>
+      <h1>Arc Transit Portal</h1>
+      <p class="auth-copy">
+        Private Edmonton Arc Card &amp; ETS GTFS trip ledger. Sign in with your authorized Google account to run syncs, disambiguate routes, and view monthly calendars.
+      </p>
+      <div class="auth-actions">
+        <a id="google-login-btn" href="/auth/login" class="btn btn-primary btn-lg">
+          Sign in with Google
+        </a>
+        <button id="dev-login-btn" type="button" class="btn btn-secondary btn-lg hidden">
+          Local Dev Sign-In
+        </button>
+      </div>
+      <p id="oauth-warning" class="notice notice-warn hidden">
+        Google OAuth is not configured on this server yet. Set <code>GOOGLE_CLIENT_ID</code> and <code>GOOGLE_CLIENT_SECRET</code> in <code>.env</code>.
+      </p>
+    </section>
+  </main>
+
+  <!-- Authenticated Portal -->
+  <div id="app-shell" class="app-shell hidden">
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="brand-mark brand-mark-sm" aria-hidden="true">ETS</span>
+        <div>
+          <h1 class="app-title">Arc Transit Portal</h1>
+          <div class="topbar-meta" id="topbar-meta">America/Edmonton</div>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <button id="gtfs-chip" type="button" class="chip-btn" title="View or refresh ETS GTFS cache">
+          GTFS: loading…
+        </button>
+        <span id="user-email-label" class="user-email"></span>
+        <button id="logout-btn" type="button" class="btn btn-ghost btn-sm">Sign out</button>
+      </div>
+    </header>
+
+    <main class="container">
+      <!-- Cooldown / Global Banner -->
+      <div id="cooldown-banner" class="notice notice-danger hidden">
+        <div class="notice-row">
+          <span id="cooldown-text"></span>
+          <button id="reset-cooldown-btn" type="button" class="btn btn-sm btn-secondary">Reset cooldown</button>
+        </div>
+      </div>
+
+      <!-- Primary 'transit' Action Bar -->
+      <section class="panel sync-panel" aria-labelledby="sync-heading">
+        <div class="sync-header">
+          <div>
+            <h2 id="sync-heading">Transit Run</h2>
+            <p class="muted" id="sync-range-hint">Default range: loading…</p>
+          </div>
+          <div class="sync-primary-actions">
+            <button id="run-sync-btn" type="button" class="btn btn-primary">
+              Run Transit Sync
+            </button>
+            <button id="toggle-options-btn" type="button" class="btn btn-secondary" aria-expanded="false">
+              Options &amp; Import
+            </button>
+          </div>
+        </div>
+
+        <!-- Expandable Options / Upload / Legacy Import -->
+        <div id="sync-options" class="sync-options hidden">
+          <div class="options-grid">
+            <div class="option-group">
+              <h3>Fetch Options (myarc.ca)</h3>
+              <div class="field-row">
+                <label class="field">
+                  <span>From date</span>
+                  <input id="fetch-from" type="date" />
+                </label>
+                <label class="field">
+                  <span>To date</span>
+                  <input id="fetch-to" type="date" />
+                </label>
+              </div>
+              <div class="checkbox-stack">
+                <label class="checkbox-row">
+                  <input id="opt-refresh-gtfs" type="checkbox" />
+                  <span>Force refresh ETS GTFS feed</span>
+                </label>
+                <label class="checkbox-row">
+                  <input id="opt-auto-pick" type="checkbox" />
+                  <span>Auto-pick top ranked route (skip queue, like <code>-nd</code>)</span>
+                </label>
+                <label class="checkbox-row">
+                  <input id="opt-allow-shift" type="checkbox" />
+                  <span>Allow ±1h timestamp shift (override safety check)</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="option-group">
+              <h3>Manual Arc CSV Upload</h3>
+              <p class="muted small">Fallback if myarc.ca changes its login form or you already downloaded a CSV.</p>
+              <form id="upload-arc-form" class="inline-upload">
+                <input id="arc-file-input" type="file" accept=".csv,text/csv" required />
+                <button type="submit" class="btn btn-secondary btn-sm">Process Arc CSV</button>
+              </form>
+            </div>
+
+            <div class="option-group">
+              <h3>Legacy History Import</h3>
+              <p class="muted small">Import <code>bus-tracking-legacy-month-data.json</code>, an older <code>YYYY_MM.csv</code>, or <code>corrections.csv</code>.</p>
+              <form id="upload-legacy-form" class="inline-upload">
+                <input id="legacy-file-input" type="file" accept=".json,.csv,application/json,text/csv" required />
+                <button type="submit" class="btn btn-secondary btn-sm">Import Legacy Data</button>
+              </form>
+            </div>
+          </div>
+        </div>
+
+        <!-- Live CLI-style Run Output -->
+        <div id="run-output-box" class="run-output hidden">
+          <div class="run-output-header">
+            <span id="run-output-title">Latest Run Output</span>
+            <button id="close-output-btn" type="button" class="btn btn-ghost btn-xs">Hide</button>
+          </div>
+          <pre id="run-output-pre"></pre>
+        </div>
+      </section>
+
+      <!-- Disambiguation & Review Queue -->
+      <section id="queue-section" class="panel queue-panel hidden" aria-labelledby="queue-heading">
+        <div class="section-header">
+          <div>
+            <h2 id="queue-heading">Needs Your Answer <span id="queue-count-badge" class="count-badge">0</span></h2>
+            <p class="muted small">Candidates are ranked by your past riding history. Confirmed rides update the calendar immediately.</p>
+          </div>
+        </div>
+        <div id="queue-list" class="queue-list"></div>
+      </section>
+
+      <!-- Month Workspace -->
+      <section class="panel workspace-panel" aria-labelledby="workspace-heading">
+        <div class="workspace-toolbar">
+          <div class="month-nav">
+            <button id="prev-month-btn" type="button" class="btn btn-secondary btn-sm" aria-label="Previous month">&larr;</button>
+            <select id="month-select" class="month-select" aria-label="Select month"></select>
+            <button id="next-month-btn" type="button" class="btn btn-secondary btn-sm" aria-label="Next month">&rarr;</button>
+            <h2 id="workspace-heading" class="sr-only">Monthly Transit View</h2>
+          </div>
+
+          <div class="view-tabs" role="tablist" aria-label="View mode">
+            <button id="tab-calendar" type="button" role="tab" aria-selected="true" class="tab-btn active" data-view="calendar">Calendar</button>
+            <button id="tab-table" type="button" role="tab" aria-selected="false" class="tab-btn" data-view="table">Trip List</button>
+            <button id="tab-text" type="button" role="tab" aria-selected="false" class="tab-btn" data-view="text">Text Output</button>
+            <button id="tab-runs" type="button" role="tab" aria-selected="false" class="tab-btn" data-view="runs">Run Log</button>
+          </div>
+
+          <div class="export-actions">
+            <a id="download-png-btn" href="#" target="_blank" rel="noopener" class="btn btn-secondary btn-sm">Open PNG</a>
+            <a id="download-csv-btn" href="#" class="btn btn-secondary btn-sm">CSV</a>
+          </div>
+        </div>
+
+        <!-- View 1: Interactive Calendar -->
+        <div id="view-calendar" class="view-pane">
+          <div class="calendar-layout">
+            <div class="calendar-main">
+              <div class="calendar-meta-bar">
+                <strong id="cal-month-title">Loading…</strong>
+                <span id="cal-month-stats" class="muted small"></span>
+              </div>
+              <div class="dow-row" aria-hidden="true">
+                <div>Mon</div><div>Tue</div><div>Wed</div><div>Thu</div><div>Fri</div><div>Sat</div><div>Sun</div>
+              </div>
+              <div id="calendar-grid" class="calendar-grid"></div>
+            </div>
+
+            <aside class="legend-panel" aria-label="Route legend">
+              <div class="legend-header">
+                <h3>Routes</h3>
+                <button id="clear-filter-btn" type="button" class="btn btn-ghost btn-xs hidden">Clear filter</button>
+              </div>
+              <div id="calendar-legend" class="legend-list"></div>
+              <div class="legend-footer">
+                <p class="muted tiny">Click any ride bar to inspect, correct, or delete. Click a route above to highlight it.</p>
+              </div>
+            </aside>
+          </div>
+        </div>
+
+        <!-- View 2: Tabular Trip List -->
+        <div id="view-table" class="view-pane hidden">
+          <div class="table-controls">
+            <span id="table-count-label" class="muted small"></span>
+            <label class="checkbox-row small">
+              <input id="show-deleted-toggle" type="checkbox" />
+              <span>Show soft-deleted rides</span>
+            </label>
+          </div>
+          <div class="table-wrap">
+            <table class="rides-table">
+              <thead>
+                <tr>
+                  <th>Date &amp; Time</th>
+                  <th>Route</th>
+                  <th>Entry &rarr; Exit</th>
+                  <th>Duration</th>
+                  <th>Status</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody id="rides-table-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- View 3: Classic Text Output -->
+        <div id="view-text" class="view-pane hidden">
+          <div class="text-toolbar">
+            <span class="muted small">Classic plain-text trip output (chronological)</span>
+            <button id="copy-text-btn" type="button" class="btn btn-secondary btn-sm">Copy Text</button>
+          </div>
+          <pre id="plain-text-output" class="plain-text-box"></pre>
+        </div>
+
+        <!-- View 4: Sync Run History -->
+        <div id="view-runs" class="view-pane hidden">
+          <div id="runs-list" class="runs-list"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Ride Inspector / Edit Modal -->
+  <dialog id="ride-modal" class="modal">
+    <form id="ride-edit-form" class="modal-card">
+      <div class="modal-header">
+        <div>
+          <h3 id="modal-title">Edit Ride</h3>
+          <p id="modal-raw-provenance" class="muted tiny"></p>
+        </div>
+        <button id="modal-close-btn" type="button" class="btn btn-ghost btn-sm" aria-label="Close">&times;</button>
+      </div>
+
+      <input type="hidden" id="edit-ride-id" />
+
+      <div class="modal-grid">
+        <label class="field">
+          <span>Route</span>
+          <input id="edit-route" type="text" placeholder="e.g. 5, 51, Capital Line" />
+        </label>
+        <label class="field">
+          <span>Direction</span>
+          <input id="edit-direction" type="text" placeholder="e.g. Coliseum, Century Park" />
+        </label>
+        <label class="field field-full">
+          <span>Entry Stop</span>
+          <input id="edit-entry-stop" type="text" required />
+        </label>
+        <label class="field field-full">
+          <span>Exit Stop</span>
+          <input id="edit-exit-stop" type="text" placeholder="Leave blank if missing tap-off" />
+        </label>
+        <label class="field">
+          <span>Start Time (ISO local)</span>
+          <input id="edit-start-time" type="text" required />
+        </label>
+        <label class="field">
+          <span>End Time (ISO local)</span>
+          <input id="edit-end-time" type="text" placeholder="YYYY-MM-DDTHH:MM:SS" />
+        </label>
+        <label class="field field-full">
+          <span>Correction Note (optional)</span>
+          <input id="edit-note" type="text" placeholder="e.g. Terminal stuck on wrong stop" />
+        </label>
+      </div>
+
+      <p class="muted tiny">Manual edits are locked to this raw Arc tap and will never be overwritten by future overlapping syncs.</p>
+
+      <div class="modal-footer">
+        <button id="modal-delete-btn" type="button" class="btn btn-danger-ghost">Delete Ride</button>
+        <div class="modal-footer-right">
+          <button id="modal-cancel-btn" type="button" class="btn btn-secondary">Cancel</button>
+          <button type="submit" class="btn btn-primary">Save Changes</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Toast Container -->
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Secrets & local config
+.env
+.env.*
+!.env.example
+
+# Live data, databases, caches & personal exports
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+data/
+gtfs_cache/
+*.csv
+*.png
+*legacy*data*.json
+transaction_export*.csv
+route_choices.json
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/

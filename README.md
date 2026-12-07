@@ -1,0 +1,123 @@
+# Arc Transit Portal (`bus-tracking-app-silver-guacamole`)
+
+A clean-slate rewrite of `bus-tracking-manual` built as a private, single-user web portal for a Google Cloud `e2-micro` VM (`your-vm`, Debian 12, Python 3.11+).
+
+Access it from any device where you are signed into Google to run `transit` syncs against `myarc.ca`, disambiguate overlapping ETS routes, fix bad Arc tap data permanently, and browse or export monthly commute calendars (interactive web view + headless PNG + CSV + plain-text output).
+
+---
+
+## Key Improvements Over `bus-tracking-manual`
+
+- **One unified SQLite database (`WAL` mode)** instead of append-only per-month CSVs, `corrections.csv`, and expiring `route_choices.json`. Months are sliced dynamically on the frontend/API.
+- **Rides keyed on immutable raw Arc taps:**
+  - In-progress rides (entry tap with no exit yet) upgrade **in-place** on the next sync instead of creating duplicates.
+  - Manual edits and soft-deletes are permanently protected against future overlapping fetches.
+- **myarc.ca ±1h time-shift protection:** blocks and warns if an export's timestamps are shifted ±60 minutes relative to your saved history so shifted duplicates are never written.
+- **Strict route matching:**
+  - Uses Arc's `Service Type` (`ETS LRT` vs `ETS Local`) to prevent bus/LRT cross-matches.
+  - Rejects `entry == exit`, handles loop routes across all stop occurrences, and flags `RSFS Default Location` / impossible durations into the **Needs Your Answer** review queue.
+- **History-ranked disambiguation & missing-tap suggestions:** candidate routes are ranked by your personal riding frequency (stop pair, hour window, weekday), and missing tap-offs show a 1-click historical exit suggestion.
+- **Low-RAM PNG calendar renderer:** renders monthly calendar PNGs with **Pillow** (~10 MB RAM) instead of Matplotlib (~154 MB RAM), with **stable per-route colors** that never shuffle mid-month.
+- **Google OAuth2 (PKCE) with strict email allowlist:** locked to `ALLOWED_GOOGLE_EMAILS`, with a `users` table and `user_id` foreign keys ready for multi-user support later.
+- **Explicit `America/Edmonton` timezone:** fetch windows and month boundaries never drift on a UTC Linux VM.
+
+---
+
+## Local Development
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r requirements-dev.txt
+cp .env.example .env
+```
+
+For quick local testing without Google OAuth, edit `.env`:
+
+```env
+ALLOW_DEV_AUTH=true
+DEV_AUTH_EMAIL=you@example.com
+BASE_URL=http://127.0.0.1:8080
+```
+
+Run the server and tests:
+
+```bash
+.venv/bin/uvicorn app.main:app --reload --port 8080
+.venv/bin/pytest
+```
+
+---
+
+## Deploying to `your-vm` (GCP `e2-micro`)
+
+### 1. Create Google OAuth2 Credentials
+
+1. In [Google Cloud Console](https://console.cloud.google.com/) (project `your-gcp-project` or any project), go to **APIs & Services → Credentials → Create Credentials → OAuth client ID** (`Web application`).
+2. Add Authorized Redirect URI:
+   ```
+   https://<your-portal-hostname>/auth/callback
+   ```
+3. Copy the Client ID and Client Secret into your local `.env` (never commit `.env`):
+   ```env
+   APP_SECRET_KEY=<run: python3 -c "import secrets; print(secrets.token_urlsafe(48))">
+   BASE_URL=https://<your-portal-hostname>
+   GOOGLE_CLIENT_ID=<client-id>
+   GOOGLE_CLIENT_SECRET=<client-secret>
+   ALLOWED_GOOGLE_EMAILS=you@example.com
+   MYARC_EMAIL=<your myarc email>
+   MYARC_PASSWORD=<your myarc password>
+   ALLOW_DEV_AUTH=false
+   ```
+
+### 2. Expose HTTPS to `127.0.0.1:8080` on the VM
+
+Because Google OAuth2 requires an HTTPS hostname (bare IPs like `203.0.113.10` are rejected), pick **one** of these lightweight options:
+
+- **Option A — Tailscale Funnel (easiest, free `*.ts.net` HTTPS, zero GCP firewall changes):**
+  ```bash
+  # On the VM:
+  curl -fsSL https://tailscale.com/install.sh | sh
+  sudo tailscale up
+  sudo tailscale funnel --bg 8080
+  # Your URL is https://<machine>.<tailnet>.ts.net (works from any device, no Tailscale needed on clients)
+  ```
+- **Option B — Cloudflare Tunnel (zero GCP firewall changes, survives ephemeral IP changes, uses your own domain):**
+  Install `cloudflared` on the VM and route `transit.yourdomain.com` → `http://127.0.0.1:8080`.
+- **Option C — Caddy directly on the VM (uses your own domain or DuckDNS):**
+  Open GCP firewall ports `tcp:80` and `tcp:443`, install Caddy, and use `deploy/Caddyfile.example`.
+
+### 3. Deploy the App
+
+From your workstation:
+
+```bash
+chmod +x deploy/setup.sh deploy/update.sh
+./deploy/update.sh --env   # first deploy (runs setup.sh automatically)
+./deploy/update.sh         # subsequent code-only deploys (never overwrites .env or live .db)
+```
+
+Useful VM commands:
+
+```bash
+gcloud compute ssh <your-vm> --zone=us-central1-a --command='sudo systemctl status bus-tracker --no-pager'
+gcloud compute ssh <your-vm> --zone=us-central1-a --command='sudo journalctl -u bus-tracker -n 50 --no-pager'
+
+# Pull a read-only backup of the live SQLite DB
+gcloud compute ssh <your-vm> --zone=us-central1-a --command='sudo cp /opt/bus-tracker/data/bus_tracker.db /tmp/bus_tracker.copy.db && sudo chmod 644 /tmp/bus_tracker.copy.db'
+gcloud compute scp --zone=us-central1-a <your-vm>:/tmp/bus_tracker.copy.db ./bus_tracker.backup.db
+```
+
+---
+
+## Importing Your Legacy History
+
+You can import `bus-tracking-legacy-month-data.json` (or individual `YYYY_MM*.csv` files and `corrections.csv`) either:
+
+1. **In the Web Portal:** click **Options & Import → Import Legacy Data** and upload `bus-tracking-legacy-month-data.json`.
+2. **Via CLI on the VM:**
+   ```bash
+   sudo -u busbot /opt/bus-tracker/.venv/bin/python -m app.cli import-legacy \
+     /tmp/bus-tracking-legacy-month-data.json --email you@example.com
+   ```
+
+The importer is idempotent (re-uploading skips already-imported rides) and aligns its raw tap keys with future `myarc.ca` syncs.
