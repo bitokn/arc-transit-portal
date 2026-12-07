@@ -26,6 +26,7 @@ def _build_test_app(tmp_path: Path, *, allow_dev_auth: bool = True):
         google_client_id="",
         google_client_secret="",
         allowed_google_emails=frozenset({"owner@example.com"}),
+        myarc_owner_emails=frozenset({"owner@example.com"}),
         myarc_email="",
         myarc_password="",
         myarc_lockout_cooldown_minutes=30,

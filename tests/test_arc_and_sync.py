@@ -104,6 +104,7 @@ def _make_settings(tmp_path: Path) -> Settings:
         google_client_id="",
         google_client_secret="",
         allowed_google_emails=frozenset({"owner@example.com"}),
+        myarc_owner_emails=frozenset({"owner@example.com"}),
         myarc_email="arc@example.com",
         myarc_password="pw",
         myarc_lockout_cooldown_minutes=30,

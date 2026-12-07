@@ -184,3 +184,26 @@ class AuthManager:
                 detail="Authentication required.",
             )
         return user
+
+    def is_myarc_owner(self, user: dict[str, Any] | None) -> bool:
+        """True if this user is permitted to invoke server-side myarc.ca credentials."""
+        if not user:
+            return False
+        email = (user.get("email") or "").strip().lower()
+        if not email:
+            return False
+        if self.settings.myarc_owner_emails:
+            return email in self.settings.myarc_owner_emails
+        # Backwards-compatible default when MYARC_OWNER_EMAILS is unset: allow listed emails
+        if self.settings.allow_dev_auth and email == self.settings.dev_auth_email:
+            return True
+        return email in self.settings.allowed_google_emails
+
+    def require_myarc_owner(self, request: Request) -> dict[str, Any]:
+        user = self.require_user(request)
+        if not self.is_myarc_owner(user):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Server-side myarc.ca sync is restricted to the portal owner. Please upload your Arc CSV instead.",
+            )
+        return user

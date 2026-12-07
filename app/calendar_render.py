@@ -134,38 +134,48 @@ def build_direction_color_map(
     return get_route_color_map(route_pairs)
 
 
-def build_month_calendar_payload(
-    db: Database, user_id: int, year: int, month: int
+def build_month_calendar_payload_from_rides(
+    rides: list[dict[str, Any]], year: int, month: int
 ) -> dict[str, Any]:
-    """Builds the complete JSON payload for the interactive browser calendar & PNG renderer."""
+    """Builds the month calendar payload purely from an in-memory list of rides (stateless)."""
     month_str = f"{year:04d}-{month:02d}"
-    rides = db.list_rides(user_id, month=month_str, include_deleted=False)
-    color_map = build_direction_color_map(db, rides)
-
-    days_map: dict[int, list[dict[str, Any]]] = {}
+    filtered: list[dict[str, Any]] = []
     for r in rides:
+        if r.get("status") == "deleted":
+            continue
+        start_raw = r.get("start_time") or ""
         try:
-            start_dt = dt.datetime.fromisoformat(r["start_time"])
+            start_dt = dt.datetime.fromisoformat(start_raw)
         except (ValueError, TypeError):
             continue
-        if start_dt.year != year or start_dt.month != month:
-            continue
+        if start_dt.year == year and start_dt.month == month:
+            filtered.append(r)
+
+    route_pairs = [
+        ((r.get("route") or "Unknown Route").strip(), (r.get("direction") or "Unknown Dir").strip())
+        for r in filtered
+    ]
+    color_map = get_route_color_map(route_pairs)
+
+    days_map: dict[int, list[dict[str, Any]]] = {}
+    for r in filtered:
+        start_dt = dt.datetime.fromisoformat(r["start_time"])
         route = (r.get("route") or "Unknown Route").strip()
         direction = (r.get("direction") or "Unknown Dir").strip()
         color = color_map.get(route, {}).get(direction, UNKNOWN_COLOR)
         days_map.setdefault(start_dt.day, []).append(
             {
-                "id": r["id"],
+                "id": r.get("id"),
                 "route": route,
                 "direction": direction,
-                "entry_stop": r["entry_stop"],
+                "entry_stop": r.get("entry_stop", ""),
                 "exit_stop": r.get("exit_stop"),
                 "start_time": r["start_time"],
                 "end_time": r.get("end_time"),
                 "time_label": start_dt.strftime("%H:%M"),
                 "duration_seconds": r.get("duration_seconds"),
-                "status": r["status"],
-                "is_guessed": r["is_guessed"],
+                "status": r.get("status", "confirmed"),
+                "is_guessed": bool(r.get("is_guessed", False)),
                 "note": r.get("note", ""),
                 "color": color,
             }
@@ -197,6 +207,15 @@ def build_month_calendar_payload(
         "legend": legend,
         "total_rides": sum(len(v) for v in days_map.values()),
     }
+
+
+def build_month_calendar_payload(
+    db: Database, user_id: int, year: int, month: int
+) -> dict[str, Any]:
+    """Builds the complete JSON payload for the interactive browser calendar & PNG renderer."""
+    month_str = f"{year:04d}-{month:02d}"
+    rides = db.list_rides(user_id, month=month_str, include_deleted=False)
+    return build_month_calendar_payload_from_rides(rides, year, month)
 
 
 def _load_font(size: int, *, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:

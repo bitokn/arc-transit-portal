@@ -6,16 +6,22 @@ import csv
 import datetime as dt
 import io
 import logging
+import time
+from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.auth import AuthManager
-from app.calendar_render import build_month_calendar_payload, render_calendar_png
+from app.calendar_render import (
+    build_month_calendar_payload,
+    build_month_calendar_payload_from_rides,
+    render_calendar_png,
+)
 from app.config import Settings, load_settings
 from app.db import Database
 from app.gtfs import GTFSError, get_cache_status, load_all_patterns
@@ -30,11 +36,17 @@ from app.sync_service import (
     compute_default_fetch_range,
     format_ride_line,
     ingest_arc_csv,
+    parse_arc_csv_stateless,
     run_arc_fetch_sync,
 )
 
 logger = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).parent / "static"
+
+PUBLIC_MAX_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB max per CSV upload
+PUBLIC_RATE_LIMIT_REQUESTS = 30
+PUBLIC_RATE_LIMIT_WINDOW_SECONDS = 60.0
+PUBLIC_MAX_PNG_RIDES = 500
 
 
 class FetchSyncRequest(BaseModel):
@@ -63,6 +75,12 @@ class RidePatchRequest(BaseModel):
 
 class DeleteRideRequest(BaseModel):
     note: str = ""
+
+
+class PublicRenderPngRequest(BaseModel):
+    year: int = Field(..., ge=2000, le=2100)
+    month: int = Field(..., ge=1, le=12)
+    rides: list[dict[str, Any]] = Field(default_factory=list, max_length=PUBLIC_MAX_PNG_RIDES)
 
 
 def _parse_optional_date(raw: str | None) -> dt.date | None:
@@ -134,7 +152,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def current_user(request: Request) -> dict[str, Any]:
         return auth.require_user(request)
 
-    # --- Health & Root ---
+    def current_myarc_owner(request: Request) -> dict[str, Any]:
+        return auth.require_myarc_owner(request)
+
+    # Simple per-IP sliding-window rate limiter for unauthenticated /api/public/* endpoints
+    public_rate_hits: dict[str, list[float]] = defaultdict(list)
+
+    def enforce_public_rate_limit(request: Request) -> None:
+        client_ip = (
+            request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+            or (request.client.host if request.client else "unknown")
+        )
+        now = time.monotonic()
+        cutoff = now - PUBLIC_RATE_LIMIT_WINDOW_SECONDS
+        recent = [t for t in public_rate_hits[client_ip] if t > cutoff]
+        if len(recent) >= PUBLIC_RATE_LIMIT_REQUESTS:
+            public_rate_hits[client_ip] = recent
+            raise HTTPException(
+                status_code=429,
+                detail="Too many requests. Please wait a minute and try again.",
+            )
+        recent.append(now)
+        public_rate_hits[client_ip] = recent
+
+    # --- Health, Root & Public Zero-Login Converter ---
 
     @app.get("/health")
     def health() -> dict[str, str]:
@@ -145,11 +186,63 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         index_path = STATIC_DIR / "index.html"
         return HTMLResponse(index_path.read_text(encoding="utf-8"))
 
+    @app.get("/try", response_class=HTMLResponse)
+    def public_try() -> HTMLResponse:
+        try_path = STATIC_DIR / "try.html"
+        return HTMLResponse(try_path.read_text(encoding="utf-8"))
+
+    @app.post("/api/public/parse")
+    async def api_public_parse(
+        request: Request,
+        file: UploadFile = File(...),
+        auto_pick_first: bool = Form(False),
+    ) -> dict[str, Any]:
+        """Stateless Arc CSV parser & ETS route matcher — no login, no DB writes."""
+        enforce_public_rate_limit(request)
+        content = await file.read(PUBLIC_MAX_UPLOAD_BYTES + 1)
+        if not content:
+            raise HTTPException(status_code=400, detail="Uploaded CSV file is empty.")
+        if len(content) > PUBLIC_MAX_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail="CSV file is too large (maximum 5 MB).",
+            )
+        try:
+            patterns, _ = load_all_patterns(
+                cfg.gtfs_cache_dir, refresh=False, today=cfg.today_local()
+            )
+        except GTFSError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+        return parse_arc_csv_stateless(
+            content,
+            patterns,
+            source_name=file.filename or "uploaded_arc.csv",
+            auto_pick_first=auto_pick_first,
+        )
+
+    @app.post("/api/public/render-png")
+    def api_public_render_png(
+        request: Request,
+        body: PublicRenderPngRequest,
+    ) -> Response:
+        """Stateless Matplotlib-style PNG calendar renderer for the public /try tool."""
+        enforce_public_rate_limit(request)
+        payload = build_month_calendar_payload_from_rides(body.rides, body.year, body.month)
+        png_bytes = render_calendar_png(payload)
+        filename = f"{body.year:04d}_{body.month:02d}.png"
+        return Response(
+            content=png_bytes,
+            media_type="image/png",
+            headers={"Content-Disposition": f'inline; filename="{filename}"'},
+        )
+
     # --- Auth ---
 
     @app.get("/api/me")
     def api_me(request: Request) -> dict[str, Any]:
         user = auth.get_current_user(request)
+        can_fetch = auth.is_myarc_owner(user)
         return {
             "authenticated": user is not None,
             "user": (
@@ -163,7 +256,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ),
             "google_oauth_configured": cfg.google_oauth_configured,
             "dev_auth_enabled": cfg.allow_dev_auth,
-            "myarc_configured": bool(cfg.myarc_email and cfg.myarc_password),
+            "myarc_configured": bool(cfg.myarc_email and cfg.myarc_password) if can_fetch else False,
+            "can_fetch_myarc": can_fetch,
             "local_tz": cfg.local_tz_name,
         }
 
@@ -194,7 +288,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except HTTPException as exc:
             if exc.status_code == 403:
                 return HTMLResponse(
-                    f"<h1>Access Restricted</h1><p>{exc.detail}</p><p><a href='/'>Back</a></p>",
+                    f"<h1>Access Restricted</h1><p>{exc.detail}</p>"
+                    f"<p>Want to convert your own Arc CSV without signing in? <a href='/try'>Use the public CSV converter</a>.</p>"
+                    f"<p><a href='/'>Back</a></p>",
                     status_code=403,
                 )
             raise
@@ -222,14 +318,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def api_overview(user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
         today = cfg.today_local()
         default_from, default_to = compute_default_fetch_range(db, user["id"], today)
-        cooldown = check_myarc_cooldown(db)
+        can_fetch = auth.is_myarc_owner(user)
+        cooldown = check_myarc_cooldown(db) if can_fetch else None
         gtfs_status = get_cache_status(cfg.gtfs_cache_dir, today)
         return {
             "today": today.isoformat(),
             "local_tz": cfg.local_tz_name,
             "default_fetch_from": default_from.isoformat(),
             "default_fetch_to": default_to.isoformat(),
-            "myarc_configured": bool(cfg.myarc_email and cfg.myarc_password),
+            "can_fetch_myarc": can_fetch,
+            "myarc_configured": bool(cfg.myarc_email and cfg.myarc_password) if can_fetch else False,
             "myarc_cooldown_until": cooldown.isoformat() if cooldown else None,
             "stats": db.get_summary_stats(user["id"]),
             "months": db.list_months(user["id"]),
@@ -250,7 +348,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/sync/fetch")
     def api_sync_fetch(
         body: FetchSyncRequest,
-        user: dict[str, Any] = Depends(current_user),
+        user: dict[str, Any] = Depends(current_myarc_owner),
     ) -> dict[str, Any]:
         date_from = _parse_optional_date(body.date_from)
         date_to = _parse_optional_date(body.date_to)
@@ -294,7 +392,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"run": run}
 
     @app.post("/api/sync/reset-cooldown")
-    def api_reset_cooldown(user: dict[str, Any] = Depends(current_user)) -> dict[str, bool]:
+    def api_reset_cooldown(user: dict[str, Any] = Depends(current_myarc_owner)) -> dict[str, bool]:
         clear_myarc_cooldown(db)
         return {"ok": True}
 

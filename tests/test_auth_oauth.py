@@ -25,6 +25,7 @@ def _make_oauth_app(tmp_path: Path):
         google_client_id="fake-client-id",
         google_client_secret="fake-client-secret",
         allowed_google_emails=frozenset({"owner@example.com"}),
+        myarc_owner_emails=frozenset({"owner@example.com"}),
         myarc_email="",
         myarc_password="",
         myarc_lockout_cooldown_minutes=30,

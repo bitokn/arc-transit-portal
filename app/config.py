@@ -37,6 +37,7 @@ class Settings:
     google_client_id: str
     google_client_secret: str
     allowed_google_emails: frozenset[str]
+    myarc_owner_emails: frozenset[str]
     myarc_email: str
     myarc_password: str
     myarc_lockout_cooldown_minutes: int
@@ -83,6 +84,8 @@ def load_settings(env_file: str | Path | None = None) -> Settings:
         secret = secrets.token_urlsafe(32)
 
     base_url = os.environ.get("BASE_URL", "http://127.0.0.1:8080").rstrip("/")
+    allowed_emails = _parse_emails(os.environ.get("ALLOWED_GOOGLE_EMAILS"))
+    owner_emails = _parse_emails(os.environ.get("MYARC_OWNER_EMAILS"))
 
     return Settings(
         app_secret_key=secret,
@@ -95,7 +98,8 @@ def load_settings(env_file: str | Path | None = None) -> Settings:
         gtfs_cache_dir=gtfs_cache_dir,
         google_client_id=os.environ.get("GOOGLE_CLIENT_ID", "").strip(),
         google_client_secret=os.environ.get("GOOGLE_CLIENT_SECRET", "").strip(),
-        allowed_google_emails=_parse_emails(os.environ.get("ALLOWED_GOOGLE_EMAILS")),
+        allowed_google_emails=allowed_emails,
+        myarc_owner_emails=owner_emails,
         myarc_email=os.environ.get("MYARC_EMAIL", "").strip(),
         myarc_password=os.environ.get("MYARC_PASSWORD", "").strip(),
         myarc_lockout_cooldown_minutes=int(

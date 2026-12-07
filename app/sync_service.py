@@ -499,3 +499,73 @@ def run_arc_fetch_sync(
         auto_pick_first=auto_pick_first,
         allow_time_shift=allow_time_shift,
     )
+
+
+def parse_arc_csv_stateless(
+    csv_bytes: bytes,
+    patterns: list[RoutePattern],
+    *,
+    source_name: str = "uploaded_arc.csv",
+    auto_pick_first: bool = False,
+) -> dict[str, Any]:
+    """Parses and matches an Arc CSV completely in memory (no DB reads or writes).
+
+    Used by the public zero-login /try portal so visitors' trip data is never stored
+    on the server and cannot touch the owner's database or credentials.
+    """
+    taps = parse_arc_csv_bytes(csv_bytes)
+    paired, tap_warnings = pair_taps(taps)
+    empty_analyzer = HistoricalAnalyzer([])
+
+    rides: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    disambiguate_count = 0
+    review_count = 0
+
+    for idx, p in enumerate(paired, start=1):
+        entry_iso = p.entry.timestamp.isoformat(timespec="seconds")
+        exit_stop = p.exit.location if p.exit else None
+        exit_iso = p.exit.timestamp.isoformat(timespec="seconds") if p.exit else None
+        raw_key = make_raw_tap_key(p.entry.location, entry_iso, exit_stop, exit_iso)
+        if raw_key in seen_keys:
+            continue
+        seen_keys.add(raw_key)
+
+        ride = _classify_paired_tap(
+            p,
+            patterns,
+            empty_analyzer,
+            auto_pick_first=auto_pick_first,
+            source="public_upload",
+        )
+        ride["id"] = idx
+        ride["raw_tap_key"] = raw_key
+        rides.append(ride)
+
+        if ride["status"] == "needs_disambiguation":
+            disambiguate_count += 1
+        elif ride["status"] in {"needs_review", "incomplete"}:
+            review_count += 1
+
+    lines = [
+        f"Source: {source_name}",
+        (
+            f"Summary: {len(rides)} rides parsed"
+            + (f", {disambiguate_count} need route choice" if disambiguate_count else "")
+            + (f", {review_count} need review" if review_count else "")
+        ),
+    ]
+    lines.extend(f"Note: {w}" for w in tap_warnings)
+    for r in rides:
+        lines.append(f"  {format_ride_line(r)}")
+
+    return {
+        "rides": rides,
+        "warnings": tap_warnings,
+        "summary_text": "\n".join(lines),
+        "counts": {
+            "total": len(rides),
+            "disambiguate": disambiguate_count,
+            "review": review_count,
+        },
+    }

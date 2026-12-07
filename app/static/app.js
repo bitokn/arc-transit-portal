@@ -141,15 +141,20 @@ function renderOverview(ov) {
   const stats = ov.stats || {};
   $("topbar-meta").textContent = `${ov.local_tz} · ${stats.total_rides - (stats.deleted_count || 0)} rides`;
 
-  const hint = ov.myarc_configured
-    ? `Default fetch: ${ov.default_fetch_from} → ${ov.default_fetch_to} (America/Edmonton)`
-    : "myarc.ca credentials not set in .env — use Manual Arc CSV Upload or configure MYARC_EMAIL/PASSWORD.";
-  $("sync-range-hint").textContent = hint;
-
   const syncBtn = $("run-sync-btn");
-  syncBtn.disabled = !ov.myarc_configured || Boolean(ov.myarc_cooldown_until);
+  if (!ov.can_fetch_myarc) {
+    syncBtn.classList.add("hidden");
+    $("sync-range-hint").textContent = "Upload an Arc CSV export under Options & Import to add rides.";
+  } else {
+    syncBtn.classList.remove("hidden");
+    const hint = ov.myarc_configured
+      ? `Default fetch: ${ov.default_fetch_from} → ${ov.default_fetch_to} (America/Edmonton)`
+      : "myarc.ca credentials not set in .env — use Manual Arc CSV Upload or configure MYARC_EMAIL/PASSWORD.";
+    $("sync-range-hint").textContent = hint;
+    syncBtn.disabled = !ov.myarc_configured || Boolean(ov.myarc_cooldown_until);
+  }
 
-  if (ov.myarc_cooldown_until) {
+  if (ov.can_fetch_myarc && ov.myarc_cooldown_until) {
     $("cooldown-banner").classList.remove("hidden");
     $("cooldown-text").textContent = `myarc.ca login paused until ${ov.myarc_cooldown_until} after a rejected login to avoid locking your account.`;
   } else {
