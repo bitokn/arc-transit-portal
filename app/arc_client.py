@@ -192,9 +192,7 @@ def fetch_arc_export(
     own_session = session is None
     sess = session or requests.Session()
     try:
-        sess.headers.setdefault(
-            "User-Agent", "Mozilla/5.0 (bus-tracking-app-silver-guacamole)"
-        )
+        sess.headers["User-Agent"] = "Mozilla/5.0 (bus-tracking-app-silver-guacamole)"
         overview_html = login_myarc(sess, email, password, login_url=login_url)
         export_html = open_export_page(sess, overview_html, base_url=base_url)
         return download_export_csv(sess, export_html, start, end, export_url=export_url)

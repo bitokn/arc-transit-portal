@@ -114,9 +114,11 @@ def _make_settings(tmp_path: Path) -> Settings:
 
 def test_myarc_webforms_fetch_and_rejection():
     sess = _FakeSession(reject_login=False)
+    sess.headers["User-Agent"] = "python-requests/2.32.3"
     filename, content = fetch_arc_export(
         "arc@example.com", "pw", dt.date(2030, 1, 14), dt.date(2030, 1, 16), session=sess
     )
+    assert not sess.headers["User-Agent"].startswith("python-requests")
     assert filename == "transaction_export999.csv"
     assert content.lstrip(b"\xef\xbb\xbf").startswith(b"Date,")
 
