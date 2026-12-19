@@ -43,6 +43,7 @@ class Settings:
     myarc_lockout_cooldown_minutes: int
     allow_dev_auth: bool
     dev_auth_email: str
+    widget_token: str = ""
 
     @property
     def local_tz(self) -> ZoneInfo:
@@ -107,4 +108,5 @@ def load_settings(env_file: str | Path | None = None) -> Settings:
         ),
         allow_dev_auth=_parse_bool(os.environ.get("ALLOW_DEV_AUTH"), default=False),
         dev_auth_email=os.environ.get("DEV_AUTH_EMAIL", "dev@localhost").strip().lower(),
+        widget_token=os.environ.get("WIDGET_TOKEN", "").strip(),
     )

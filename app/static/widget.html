@@ -1,0 +1,656 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>ETS Transit Widget</title>
+  <meta name="theme-color" content="#003DA5" />
+  <style>
+    :root {
+      --ets-blue: #003DA5;
+      --ets-blue-deep: #002B75;
+      --ets-blue-surface: rgba(255, 255, 255, 0.11);
+      --ets-blue-surface-strong: rgba(255, 255, 255, 0.18);
+      --ets-border: rgba(255, 255, 255, 0.16);
+      --text-primary: #FFFFFF;
+      --text-secondary: rgba(255, 255, 255, 0.78);
+      --text-muted: rgba(255, 255, 255, 0.6);
+      --radius-lg: 24px;
+      --radius-md: 14px;
+      --radius-sm: 10px;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Helvetica, Arial, sans-serif;
+      background: linear-gradient(160deg, #001F54 0%, #002B75 45%, #001A44 100%);
+      color: var(--text-primary);
+      min-height: 100vh;
+      display: flex;
+      justify-content: center;
+      align-items: flex-start;
+      padding: 16px;
+    }
+
+    .widget-card {
+      width: 100%;
+      max-width: 440px;
+      background: linear-gradient(175deg, #0045B8 0%, var(--ets-blue) 45%, var(--ets-blue-deep) 100%);
+      border: 1px solid var(--ets-border);
+      border-radius: var(--radius-lg);
+      padding: 18px;
+      box-shadow: 0 20px 50px rgba(0, 12, 36, 0.45);
+    }
+
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+
+    .title-group h1 {
+      font-size: 1.05rem;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .badge {
+      display: inline-block;
+      font-size: 0.65rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.2);
+      color: #FFFFFF;
+    }
+
+    .date-label {
+      font-size: 0.8rem;
+      color: var(--text-secondary);
+      margin-top: 2px;
+    }
+
+    .header-actions {
+      display: flex;
+      gap: 6px;
+    }
+
+    .icon-btn {
+      background: var(--ets-blue-surface);
+      border: 1px solid var(--ets-border);
+      color: var(--text-primary);
+      border-radius: 999px;
+      padding: 6px 11px;
+      font-size: 0.75rem;
+      font-weight: 600;
+      cursor: pointer;
+      text-decoration: none;
+      transition: background 0.15s ease;
+    }
+
+    .icon-btn:hover {
+      background: var(--ets-blue-surface-strong);
+    }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      margin-bottom: 16px;
+    }
+
+    .kpi {
+      background: var(--ets-blue-surface);
+      border: 1px solid var(--ets-border);
+      border-radius: var(--radius-md);
+      padding: 10px 12px;
+    }
+
+    .kpi-label {
+      font-size: 0.68rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-secondary);
+      margin-bottom: 4px;
+    }
+
+    .kpi-value {
+      font-size: 1.35rem;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      line-height: 1.1;
+    }
+
+    .kpi-sub {
+      font-size: 0.72rem;
+      color: var(--text-muted);
+      margin-top: 3px;
+    }
+
+    .section {
+      background: rgba(0, 20, 56, 0.24);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      border-radius: var(--radius-md);
+      padding: 12px;
+      margin-bottom: 12px;
+    }
+
+    .section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+    }
+
+    .section-title {
+      font-size: 0.75rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-secondary);
+    }
+
+    .toggle-group {
+      display: inline-flex;
+      background: rgba(255, 255, 255, 0.12);
+      border-radius: 999px;
+      padding: 2px;
+      gap: 2px;
+    }
+
+    .toggle-btn {
+      background: transparent;
+      border: none;
+      color: var(--text-secondary);
+      font-size: 0.7rem;
+      font-weight: 700;
+      padding: 3px 9px;
+      border-radius: 999px;
+      cursor: pointer;
+    }
+
+    .toggle-btn.active {
+      background: #FFFFFF;
+      color: var(--ets-blue);
+    }
+
+    /* 7-day capsule bar chart */
+    .week-bars {
+      display: grid;
+      grid-template-columns: repeat(7, 1fr);
+      gap: 8px;
+      align-items: end;
+      height: 82px;
+    }
+
+    .bar-col {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 4px;
+      height: 100%;
+    }
+
+    .bar-count {
+      font-size: 0.65rem;
+      font-weight: 700;
+      color: var(--text-secondary);
+      min-height: 12px;
+    }
+
+    .bar-track {
+      width: 100%;
+      max-width: 24px;
+      flex: 1;
+      background: rgba(255, 255, 255, 0.12);
+      border-radius: 999px;
+      display: flex;
+      align-items: flex-end;
+      overflow: hidden;
+    }
+
+    .bar-fill {
+      width: 100%;
+      background: rgba(255, 255, 255, 0.72);
+      border-radius: 999px;
+      transition: height 0.25s ease;
+    }
+
+    .bar-col.today .bar-fill {
+      background: #FFFFFF;
+    }
+
+    .bar-col.today .bar-day {
+      color: #FFFFFF;
+      font-weight: 800;
+    }
+
+    .bar-day {
+      font-size: 0.68rem;
+      color: var(--text-muted);
+      font-weight: 600;
+    }
+
+    /* Stacked-bar calendar strip */
+    .cal-strip {
+      display: grid;
+      gap: 8px;
+    }
+
+    .cal-day-col {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .cal-day-head {
+      text-align: center;
+      font-size: 0.72rem;
+      font-weight: 600;
+      color: var(--text-secondary);
+      padding-bottom: 3px;
+      border-bottom: 2px solid transparent;
+    }
+
+    .cal-day-head.today {
+      color: #FFFFFF;
+      font-weight: 800;
+      border-bottom-color: #FFFFFF;
+    }
+
+    .cal-stack {
+      height: 112px;
+      display: flex;
+      flex-direction: column;
+      border-radius: var(--radius-sm);
+      overflow: hidden;
+      border: 1px solid rgba(255, 255, 255, 0.22);
+      background: rgba(255, 255, 255, 0.08);
+    }
+
+    .cal-seg {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 0.72rem;
+      font-weight: 800;
+      border-bottom: 1.5px solid #FFFFFF;
+      padding: 0 4px;
+      overflow: hidden;
+      white-space: nowrap;
+      text-overflow: ellipsis;
+    }
+
+    .cal-seg:last-child {
+      border-bottom: none;
+    }
+
+    .cal-empty {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--text-muted);
+      font-size: 0.85rem;
+    }
+
+    /* Recent rides list */
+    .rides-list {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+
+    .ride-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      background: rgba(255, 255, 255, 0.07);
+      border-radius: var(--radius-sm);
+      padding: 8px 10px;
+    }
+
+    .route-pill {
+      min-width: 44px;
+      text-align: center;
+      font-size: 0.75rem;
+      font-weight: 800;
+      padding: 4px 7px;
+      border-radius: 8px;
+      flex-shrink: 0;
+      border: 1px solid rgba(255, 255, 255, 0.2);
+    }
+
+    .ride-meta {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .ride-stops {
+      font-size: 0.8rem;
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .ride-sub {
+      font-size: 0.7rem;
+      color: var(--text-secondary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      margin-top: 1px;
+    }
+
+    .ride-time {
+      text-align: right;
+      flex-shrink: 0;
+    }
+
+    .ride-clock {
+      font-size: 0.78rem;
+      font-weight: 700;
+    }
+
+    .ride-dur {
+      font-size: 0.68rem;
+      color: var(--text-muted);
+    }
+
+    /* Collapsible KWGT helper */
+    details.kwgt-helper {
+      background: rgba(0, 15, 42, 0.35);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: var(--radius-md);
+      padding: 10px 12px;
+      font-size: 0.76rem;
+    }
+
+    details.kwgt-helper summary {
+      cursor: pointer;
+      font-weight: 700;
+      color: var(--text-secondary);
+      list-style: none;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    details.kwgt-helper summary::-webkit-details-marker {
+      display: none;
+    }
+
+    .kwgt-body {
+      margin-top: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      color: var(--text-secondary);
+    }
+
+    .kwgt-code {
+      display: block;
+      background: rgba(0, 0, 0, 0.32);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 8px;
+      padding: 7px 9px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.68rem;
+      color: #E2EEFF;
+      word-break: break-all;
+      user-select: all;
+    }
+
+    .kwgt-label {
+      font-size: 0.68rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-muted);
+      margin-bottom: 3px;
+    }
+
+    .status-box {
+      text-align: center;
+      padding: 28px 16px;
+      color: var(--text-secondary);
+      font-size: 0.9rem;
+    }
+
+    .status-box a {
+      display: inline-block;
+      margin-top: 12px;
+      background: #FFFFFF;
+      color: var(--ets-blue);
+      padding: 8px 16px;
+      border-radius: 999px;
+      text-decoration: none;
+      font-weight: 700;
+      font-size: 0.85rem;
+    }
+  </style>
+</head>
+<body>
+  <main class="widget-card" id="widgetCard">
+    <header class="header">
+      <div class="title-group">
+        <h1>Arc Transit <span class="badge">ETS Blue</span></h1>
+        <div class="date-label" id="dateLabel">Loading…</div>
+      </div>
+      <div class="header-actions">
+        <button class="icon-btn" id="refreshBtn" type="button" title="Refresh">↻</button>
+        <a class="icon-btn" href="/">Portal</a>
+      </div>
+    </header>
+
+    <div id="contentArea">
+      <div class="status-box">Loading transit stats…</div>
+    </div>
+  </main>
+
+  <script>
+    (function () {
+      const params = new URLSearchParams(window.location.search);
+      const token = params.get("token") || "";
+      let activeDays = parseInt(params.get("days") || "5", 10);
+      if (![3, 4, 5].includes(activeDays)) activeDays = 5;
+
+      function apiUrl(path, extra) {
+        const u = new URL(path, window.location.origin);
+        if (extra) {
+          Object.entries(extra).forEach(([k, v]) => u.searchParams.set(k, String(v)));
+        }
+        if (token) u.searchParams.set("token", token);
+        return u.toString();
+      }
+
+      function esc(str) {
+        return String(str == null ? "" : str)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;");
+      }
+
+      function shortRoute(route) {
+        const r = String(route || "?");
+        return r.length > 8 ? r.replace(" Line", "") : r;
+      }
+
+      function renderPayload(data) {
+        const s = data.summary || {};
+        document.getElementById("dateLabel").textContent =
+          (s.date_label || "") + (s.month_name ? " · " + s.month_name : "");
+
+        const barsHtml = (data.week_bars || []).map((b) => {
+          const pct = b.rides > 0 ? Math.max(12, b.height_pct) : 0;
+          return (
+            '<div class="bar-col ' + (b.is_today ? "today" : "") + '">' +
+              '<div class="bar-count">' + (b.rides > 0 ? b.rides : "") + '</div>' +
+              '<div class="bar-track">' +
+                '<div class="bar-fill" style="height:' + pct + '%"></div>' +
+              '</div>' +
+              '<div class="bar-day">' + esc(b.short_label || b.label) + '</div>' +
+            '</div>'
+          );
+        }).join("");
+
+        const stripDays = data.calendar_days || [];
+        const stripHtml = stripDays.map((d) => {
+          const rides = d.rides || [];
+          let stackInner = '<div class="cal-empty">—</div>';
+          if (rides.length > 0) {
+            stackInner = rides.map((r) => (
+              '<div class="cal-seg" style="background:' + esc(r.color) + ';color:' + esc(r.text_color) + '" title="' +
+              esc(r.route + " (" + r.direction + ") " + r.time_label) + '">' +
+              esc(shortRoute(r.route)) +
+              '</div>'
+            )).join("");
+          }
+          return (
+            '<div class="cal-day-col">' +
+              '<div class="cal-day-head ' + (d.is_today ? "today" : "") + '">' +
+                esc(d.dow) + " " + esc(d.day_num) +
+              '</div>' +
+              '<div class="cal-stack">' + stackInner + '</div>' +
+            '</div>'
+          );
+        }).join("");
+
+        const recent = data.recent_rides || [];
+        const recentHtml = recent.length
+          ? recent.map((r) => {
+              const stops = r.exit_stop
+                ? r.entry_stop + " → " + r.exit_stop
+                : r.entry_stop + " (in progress)";
+              return (
+                '<div class="ride-row">' +
+                  '<div class="route-pill" style="background:' + esc(r.color) + ';color:' + esc(r.text_color) + '">' +
+                    esc(shortRoute(r.route)) +
+                  '</div>' +
+                  '<div class="ride-meta">' +
+                    '<div class="ride-stops">' + esc(stops) + '</div>' +
+                    '<div class="ride-sub">' + esc(r.direction) + ' · ' + esc(r.date_label) + '</div>' +
+                  '</div>' +
+                  '<div class="ride-time">' +
+                    '<div class="ride-clock">' + esc(r.time_label) + '</div>' +
+                    '<div class="ride-dur">' + esc(r.duration_label) + '</div>' +
+                  '</div>' +
+                '</div>'
+              );
+            }).join("")
+          : '<div class="status-box" style="padding:12px">No rides recorded yet.</div>';
+
+        const tokenPlaceholder = token || "<TOKEN>";
+        const jsonUrl = window.location.origin + "/api/widget?days=" + activeDays + "&token=" + tokenPlaceholder;
+        const pngUrl = window.location.origin + "/api/widget/calendar.png?days=" + activeDays + "&token=" + tokenPlaceholder;
+
+        document.getElementById("contentArea").innerHTML =
+          '<section class="kpi-grid">' +
+            '<div class="kpi">' +
+              '<div class="kpi-label">Today</div>' +
+              '<div class="kpi-value">' + esc(s.today_rides ?? 0) + '</div>' +
+              '<div class="kpi-sub">' + esc(s.today_duration_label || "0m") + '</div>' +
+            '</div>' +
+            '<div class="kpi">' +
+              '<div class="kpi-label">7 Days</div>' +
+              '<div class="kpi-value">' + esc(s.week_rides ?? 0) + '</div>' +
+              '<div class="kpi-sub">' + esc(s.week_duration_label || "0m") + '</div>' +
+            '</div>' +
+            '<div class="kpi">' +
+              '<div class="kpi-label">Month</div>' +
+              '<div class="kpi-value">' + esc(s.month_rides ?? 0) + '</div>' +
+              '<div class="kpi-sub">rides</div>' +
+            '</div>' +
+          '</section>' +
+
+          '<section class="section">' +
+            '<div class="section-head"><span class="section-title">7-Day Activity</span></div>' +
+            '<div class="week-bars">' + barsHtml + '</div>' +
+          '</section>' +
+
+          '<section class="section">' +
+            '<div class="section-head">' +
+              '<span class="section-title">Calendar Strip</span>' +
+              '<div class="toggle-group">' +
+                [3, 4, 5].map((n) => (
+                  '<button type="button" class="toggle-btn ' + (activeDays === n ? "active" : "") + '" data-days="' + n + '">' + n + 'd</button>'
+                )).join("") +
+              '</div>' +
+            '</div>' +
+            '<div class="cal-strip" style="grid-template-columns: repeat(' + stripDays.length + ', 1fr)">' +
+              stripHtml +
+            '</div>' +
+          '</section>' +
+
+          '<section class="section">' +
+            '<div class="section-head"><span class="section-title">Recent Rides</span></div>' +
+            '<div class="rides-list">' + recentHtml + '</div>' +
+          '</section>' +
+
+          '<details class="kwgt-helper">' +
+            '<summary><span>KWGT URL Helper</span><span>▾</span></summary>' +
+            '<div class="kwgt-body">' +
+              '<div>' +
+                '<div class="kwgt-label">Today Rides Formula</div>' +
+                '<code class="kwgt-code">$wg("' + esc(jsonUrl) + '", json, .summary.today_rides)$</code>' +
+              '</div>' +
+              '<div>' +
+                '<div class="kwgt-label">Calendar Strip Image URL</div>' +
+                '<code class="kwgt-code">' + esc(pngUrl) + '</code>' +
+              '</div>' +
+            '</div>' +
+          '</details>';
+
+        document.querySelectorAll(".toggle-btn").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            activeDays = parseInt(btn.getAttribute("data-days"), 10);
+            loadWidget();
+          });
+        });
+      }
+
+      async function loadWidget() {
+        try {
+          const resp = await fetch(apiUrl("/api/widget", { days: activeDays }), {
+            credentials: "same-origin",
+          });
+          if (resp.status === 401) {
+            document.getElementById("dateLabel").textContent = "Sign-in required";
+            document.getElementById("contentArea").innerHTML =
+              '<div class="status-box">' +
+                'Sign in to the portal or open this page with <code>?token=&lt;WIDGET_TOKEN&gt;</code>.' +
+                '<br /><a href="/">Go to Portal</a>' +
+              '</div>';
+            return;
+          }
+          if (!resp.ok) {
+            throw new Error("HTTP " + resp.status);
+          }
+          const data = await resp.json();
+          renderPayload(data);
+        } catch (err) {
+          document.getElementById("contentArea").innerHTML =
+            '<div class="status-box">Failed to load widget data (' + esc(err.message) + ').</div>';
+        }
+      }
+
+      document.getElementById("refreshBtn").addEventListener("click", loadWidget);
+      loadWidget();
+    })();
+  </script>
+</body>
+</html>

@@ -6,6 +6,7 @@ import csv
 import datetime as dt
 import io
 import logging
+import secrets
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -39,6 +40,7 @@ from app.sync_service import (
     parse_arc_csv_stateless,
     run_arc_fetch_sync,
 )
+from app.widget import build_widget_payload, render_widget_calendar_strip_png
 
 logger = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).parent / "static"
@@ -155,6 +157,55 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def current_myarc_owner(request: Request) -> dict[str, Any]:
         return auth.require_myarc_owner(request)
 
+    def _resolve_widget_owner_user() -> dict[str, Any] | None:
+        candidate_emails: list[str] = []
+        candidate_emails.extend(sorted(cfg.myarc_owner_emails))
+        candidate_emails.extend(sorted(cfg.allowed_google_emails))
+        if cfg.allow_dev_auth and cfg.dev_auth_email:
+            candidate_emails.append(cfg.dev_auth_email)
+        for email in candidate_emails:
+            found = db.get_user_by_email(email)
+            if found:
+                return found
+        with db.connection() as conn:
+            row = conn.execute("SELECT * FROM users ORDER BY id ASC LIMIT 1").fetchone()
+            return dict(row) if row else None
+
+    def current_widget_user(request: Request) -> dict[str, Any]:
+        # 1. Accept signed-in session cookie if present
+        user = auth.get_current_user(request)
+        if user:
+            return user
+
+        # 2. Otherwise require WIDGET_TOKEN via Authorization: Bearer or ?token=
+        expected = cfg.widget_token
+        if not expected:
+            raise HTTPException(
+                status_code=401,
+                detail="Authentication required. Sign in or configure WIDGET_TOKEN.",
+            )
+
+        provided = ""
+        auth_header = request.headers.get("authorization", "").strip()
+        if auth_header.lower().startswith("bearer "):
+            provided = auth_header[7:].strip()
+        if not provided:
+            provided = request.query_params.get("token", "").strip()
+
+        if not provided or not secrets.compare_digest(provided, expected):
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid or missing widget token.",
+            )
+
+        owner = _resolve_widget_owner_user()
+        if not owner:
+            raise HTTPException(
+                status_code=404,
+                detail="No portal user found yet. Sign in once to initialize your account.",
+            )
+        return owner
+
     # Simple per-IP sliding-window rate limiter for unauthenticated /api/public/* endpoints
     public_rate_hits: dict[tuple[str, str], list[float]] = defaultdict(list)
 
@@ -196,6 +247,46 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def public_try() -> HTMLResponse:
         try_path = STATIC_DIR / "try.html"
         return HTMLResponse(try_path.read_text(encoding="utf-8"))
+
+    @app.get("/widget", response_class=HTMLResponse)
+    def widget_page() -> HTMLResponse:
+        widget_path = STATIC_DIR / "widget.html"
+        return HTMLResponse(widget_path.read_text(encoding="utf-8"))
+
+    @app.get("/api/widget")
+    def api_widget(
+        days: int = Query(5, ge=1, le=7),
+        recent: int = Query(6, ge=1, le=20),
+        user: dict[str, Any] = Depends(current_widget_user),
+    ) -> dict[str, Any]:
+        return build_widget_payload(
+            db,
+            user["id"],
+            today=cfg.today_local(),
+            days=days,
+            recent_limit=recent,
+        )
+
+    @app.get("/api/widget/calendar.png")
+    def api_widget_calendar_png(
+        days: int = Query(5, ge=1, le=7),
+        user: dict[str, Any] = Depends(current_widget_user),
+    ) -> Response:
+        payload = build_widget_payload(
+            db,
+            user["id"],
+            today=cfg.today_local(),
+            days=days,
+        )
+        png_bytes = render_widget_calendar_strip_png(payload)
+        return Response(
+            content=png_bytes,
+            media_type="image/png",
+            headers={
+                "Content-Disposition": f'inline; filename="widget_calendar_{days}d.png"',
+                "Cache-Control": "no-store",
+            },
+        )
 
     @app.post("/api/public/parse")
     async def api_public_parse(
