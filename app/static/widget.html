@@ -186,63 +186,6 @@
       color: var(--ets-blue);
     }
 
-    /* 7-day capsule bar chart */
-    .week-bars {
-      display: grid;
-      grid-template-columns: repeat(7, 1fr);
-      gap: 8px;
-      align-items: end;
-      height: 82px;
-    }
-
-    .bar-col {
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      gap: 4px;
-      height: 100%;
-    }
-
-    .bar-count {
-      font-size: 0.65rem;
-      font-weight: 700;
-      color: var(--text-secondary);
-      min-height: 12px;
-    }
-
-    .bar-track {
-      width: 100%;
-      max-width: 24px;
-      flex: 1;
-      background: rgba(255, 255, 255, 0.12);
-      border-radius: 999px;
-      display: flex;
-      align-items: flex-end;
-      overflow: hidden;
-    }
-
-    .bar-fill {
-      width: 100%;
-      background: rgba(255, 255, 255, 0.72);
-      border-radius: 999px;
-      transition: height 0.25s ease;
-    }
-
-    .bar-col.today .bar-fill {
-      background: #FFFFFF;
-    }
-
-    .bar-col.today .bar-day {
-      color: #FFFFFF;
-      font-weight: 800;
-    }
-
-    .bar-day {
-      font-size: 0.68rem;
-      color: var(--text-muted);
-      font-weight: 600;
-    }
-
     /* Stacked-bar calendar strip */
     .cal-strip {
       display: grid;
@@ -495,19 +438,6 @@
         document.getElementById("dateLabel").textContent =
           (s.date_label || "") + (s.month_name ? " · " + s.month_name : "");
 
-        const barsHtml = (data.week_bars || []).map((b) => {
-          const pct = b.rides > 0 ? Math.max(12, b.height_pct) : 0;
-          return (
-            '<div class="bar-col ' + (b.is_today ? "today" : "") + '">' +
-              '<div class="bar-count">' + (b.rides > 0 ? b.rides : "") + '</div>' +
-              '<div class="bar-track">' +
-                '<div class="bar-fill" style="height:' + pct + '%"></div>' +
-              '</div>' +
-              '<div class="bar-day">' + esc(b.short_label || b.label) + '</div>' +
-            '</div>'
-          );
-        }).join("");
-
         const stripDays = data.calendar_days || [];
         const stripHtml = stripDays.map((d) => {
           const rides = d.rides || [];
@@ -575,11 +505,6 @@
               '<div class="kpi-value">' + esc(s.month_rides ?? 0) + '</div>' +
               '<div class="kpi-sub">rides</div>' +
             '</div>' +
-          '</section>' +
-
-          '<section class="section">' +
-            '<div class="section-head"><span class="section-title">7-Day Activity</span></div>' +
-            '<div class="week-bars">' + barsHtml + '</div>' +
           '</section>' +
 
           '<section class="section">' +
