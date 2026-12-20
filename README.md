@@ -1,6 +1,6 @@
 # Arc Transit Portal (`bus-tracking-app-silver-guacamole`)
 
-A clean-slate rewrite of `bus-tracking-manual` built as a private, single-user web portal for a Google Cloud `e2-micro` VM (`your-vm`, Debian 12, Python 3.11+).
+A clean-slate rewrite of `bus-tracking-manual` built as a single-user web portal for a lightweight Linux VM (Debian 12, Python 3.11+), plus a zero-backend client-side public demo (`demo/`) for GitHub Pages.
 
 Access it from any device where you are signed into Google to run `transit` syncs against `myarc.ca`, disambiguate overlapping ETS routes, fix bad Arc tap data permanently, and browse or export monthly commute calendars (interactive web view + headless PNG + CSV + plain-text output).
 
@@ -46,13 +46,20 @@ Run the server and tests:
 .venv/bin/pytest
 ```
 
+Run the public static demo (`demo/`) locally (no backend required):
+
+```bash
+python3 -m http.server 8000 --directory demo
+node --test demo/tests/*.test.mjs
+```
+
 ---
 
-## Deploying to `your-vm` (GCP `e2-micro`)
+## Deploying the Self-Hosted Instance (GCP `e2-micro`)
 
 ### 1. Create Google OAuth2 Credentials
 
-1. In [Google Cloud Console](https://console.cloud.google.com/) (project `your-gcp-project` or any project), go to **APIs & Services → Credentials → Create Credentials → OAuth client ID** (`Web application`).
+1. In [Google Cloud Console](https://console.cloud.google.com/), go to **APIs & Services → Credentials → Create Credentials → OAuth client ID** (`Web application`).
 2. Add Authorized Redirect URI:
    ```
    https://<your-portal-hostname>/auth/callback
@@ -64,9 +71,11 @@ Run the server and tests:
    GOOGLE_CLIENT_ID=<client-id>
    GOOGLE_CLIENT_SECRET=<client-secret>
    ALLOWED_GOOGLE_EMAILS=you@example.com
+   MYARC_OWNER_EMAILS=you@example.com
    MYARC_EMAIL=<your myarc email>
    MYARC_PASSWORD=<your myarc password>
    ALLOW_DEV_AUTH=false
+   VM_NAME=<your-gcp-vm-name>
    ```
 
 ### 2. Expose HTTPS to `127.0.0.1:8080` on the VM
@@ -92,8 +101,8 @@ From your workstation:
 
 ```bash
 chmod +x deploy/setup.sh deploy/update.sh
-./deploy/update.sh --env   # first deploy (runs setup.sh automatically)
-./deploy/update.sh         # subsequent code-only deploys (never overwrites .env or live .db)
+VM_NAME=your-vm ./deploy/update.sh --env   # first deploy (runs setup.sh automatically)
+VM_NAME=your-vm ./deploy/update.sh         # subsequent code-only deploys (never overwrites .env or live .db)
 ```
 
 Useful VM commands:

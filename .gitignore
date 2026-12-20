@@ -21,6 +21,8 @@ venv/
 data/
 gtfs_cache/
 *.csv
+!demo/data/*.csv
+!demo/data/*.json
 *.png
 *legacy*data*.json
 transaction_export*.csv

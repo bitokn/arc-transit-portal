@@ -1,12 +1,16 @@
-name: Tests
+name: CI & GitHub Pages
 
 on:
   push:
-    branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   pytest:
+    name: Python Tests (${{ matrix.python-version }})
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -18,3 +22,62 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - run: pip install -r requirements-dev.txt
       - run: pytest -v
+
+  frontend-tests:
+    name: Client-Side Demo Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: node --test demo/tests/*.test.mjs
+
+  build-pages:
+    name: Stage & Verify Static Pages Bundle
+    needs: [pytest, frontend-tests]
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: pip install -r requirements-dev.txt
+      - name: Refresh GTFS patterns (with offline fallback) & verify sample dataset
+        run: python3 scripts/build_demo_data.py
+      - name: Re-verify client-side & bundle tests after GTFS check
+        run: |
+          node --test demo/tests/*.test.mjs
+          pytest -v tests/test_public_demo_bundle.py
+      - name: Assemble clean static _site artifact (zero backend or test files)
+        run: |
+          rm -rf _site
+          mkdir -p _site
+          cp demo/index.html demo/styles.css demo/.nojekyll _site/
+          cp -r demo/js demo/data _site/
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy-pages:
+    name: Deploy to GitHub Pages
+    needs: [build-pages]
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    concurrency:
+      group: "pages"
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
