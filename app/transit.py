@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 BAD_STOP_NAMES = frozenset({"", "unknown", "rsfs default location"})
 _BAY_RE = re.compile(r"\s+Bay\s+(\w+)$", flags=re.IGNORECASE)
@@ -38,6 +38,11 @@ class RoutePattern:
     stops: tuple[str, ...]
     normalized_stops: tuple[str, ...]
     is_lrt: bool = False
+    # Lets connects() rule out almost every pattern without walking its stops.
+    stop_set: frozenset[str] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "stop_set", frozenset(self.normalized_stops))
 
     @classmethod
     def create(
@@ -65,9 +70,13 @@ class RoutePattern:
         1. Rejects entry == exit (preventing stuck-terminal taps from silently matching).
         2. Checks every occurrence of entry_stop (properly handling loop routes).
         """
-        norm_entry = normalize_stop_name(entry_stop)
-        norm_exit = normalize_stop_name(exit_stop)
+        return self.connects(normalize_stop_name(entry_stop), normalize_stop_name(exit_stop))
+
+    def connects(self, norm_entry: str, norm_exit: str) -> bool:
+        """Same as matches(), for names that are already normalized."""
         if not norm_entry or not norm_exit or norm_entry == norm_exit:
+            return False
+        if norm_entry not in self.stop_set or norm_exit not in self.stop_set:
             return False
 
         for idx, stop in enumerate(self.normalized_stops):
@@ -141,7 +150,10 @@ def find_matching_routes(
     """
     if is_suspicious_stop(entry_stop) or is_suspicious_stop(exit_stop):
         return []
-    if normalize_stop_name(entry_stop) == normalize_stop_name(exit_stop):
+    # Normalize once per ride, not once per pattern: there are over 500 patterns.
+    norm_entry = normalize_stop_name(entry_stop)
+    norm_exit = normalize_stop_name(exit_stop)
+    if norm_entry == norm_exit:
         return []
 
     def _search(subset: list[RoutePattern]) -> list[tuple[str, str]]:
@@ -151,7 +163,7 @@ def find_matching_routes(
             key = (pattern.route, pattern.direction)
             if key in seen:
                 continue
-            if pattern.matches(entry_stop, exit_stop):
+            if pattern.connects(norm_entry, norm_exit):
                 seen.add(key)
                 matches.append(key)
         return matches

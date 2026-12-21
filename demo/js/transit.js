@@ -58,6 +58,8 @@ export class RoutePattern {
     this.direction = direction;
     this.stops = Array.from(stops);
     this.normalizedStops = this.stops.map((s) => normalizeStopName(s));
+    // Lets connects() rule out almost every pattern without walking its stops.
+    this.stopSet = new Set(this.normalizedStops);
     this.isLrt = Boolean(isLrt);
   }
 
@@ -71,9 +73,16 @@ export class RoutePattern {
    * 2. Checks every occurrence of entryStop (properly handling loop routes).
    */
   matches(entryStop, exitStop) {
-    const normEntry = normalizeStopName(entryStop);
-    const normExit = normalizeStopName(exitStop);
+    return this.connects(normalizeStopName(entryStop), normalizeStopName(exitStop));
+  }
+
+  /** Same as matches(), for names that are already normalized. */
+  connects(normEntry, normExit) {
     if (!normEntry || !normExit || normEntry === normExit) {
+      return false;
+    }
+
+    if (!this.stopSet.has(normEntry) || !this.stopSet.has(normExit)) {
       return false;
     }
 
@@ -161,7 +170,10 @@ export function findMatchingRoutes(entryStop, exitStop, patterns, { isLrt = null
   if (isSuspiciousStop(entryStop) || isSuspiciousStop(exitStop)) {
     return [];
   }
-  if (normalizeStopName(entryStop) === normalizeStopName(exitStop)) {
+  // Normalize once per ride, not once per pattern: there are over 500 patterns.
+  const normEntry = normalizeStopName(entryStop);
+  const normExit = normalizeStopName(exitStop);
+  if (normEntry === normExit) {
     return [];
   }
 
@@ -171,7 +183,7 @@ export function findMatchingRoutes(entryStop, exitStop, patterns, { isLrt = null
     for (const pattern of subset) {
       const key = `${pattern.route}\0${pattern.direction}`;
       if (seen.has(key)) continue;
-      if (pattern.matches(entryStop, exitStop)) {
+      if (pattern.connects(normEntry, normExit)) {
         seen.add(key);
         matches.push([pattern.route, pattern.direction]);
       }

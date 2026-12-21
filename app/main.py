@@ -8,8 +8,11 @@ import io
 import logging
 import re
 import secrets
+import threading
 import time
 from collections import defaultdict
+from collections.abc import Iterator
+from contextlib import contextmanager
 from html import escape
 from pathlib import Path
 from typing import Any
@@ -58,6 +61,9 @@ PUBLIC_MAX_UPLOAD_BYTES = MAX_UPLOAD_BYTES
 PUBLIC_RATE_LIMIT_REQUESTS = 30
 PUBLIC_RATE_LIMIT_WINDOW_SECONDS = 60.0
 PUBLIC_MAX_PNG_RIDES = 500
+PUBLIC_MAX_PNG_ROUTES = 60  # each one adds a legend row, so this bounds the image height
+PUBLIC_MAX_JOBS = 2
+PUBLIC_MAX_TRACKED_CLIENTS = 5000
 
 # Google's error codes look like "access_denied". Anything else in ?error= did not come from Google.
 _OAUTH_ERROR_CODE = re.compile(r"[a-z_]{1,64}")
@@ -91,10 +97,19 @@ class DeleteRideRequest(BaseModel):
     note: str = ""
 
 
+class PublicRide(BaseModel):
+    """The ride fields the calendar image uses. Anything else a client sends is ignored."""
+
+    start_time: str = Field(max_length=40)
+    route: str | None = Field(None, max_length=80)
+    direction: str | None = Field(None, max_length=80)
+    status: str | None = Field(None, max_length=40)
+
+
 class PublicRenderPngRequest(BaseModel):
     year: int = Field(..., ge=2000, le=2100)
     month: int = Field(..., ge=1, le=12)
-    rides: list[dict[str, Any]] = Field(default_factory=list, max_length=PUBLIC_MAX_PNG_RIDES)
+    rides: list[PublicRide] = Field(default_factory=list, max_length=PUBLIC_MAX_PNG_RIDES)
 
 
 def _message_page(
@@ -249,10 +264,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         bucket: str = "default",
         limit: int = PUBLIC_RATE_LIMIT_REQUESTS,
     ) -> None:
-        client_ip = (
-            request.headers.get("x-forwarded-for", "").split(",")[0].strip()
-            or (request.client.host if request.client else "unknown")
-        )
+        # uvicorn --proxy-headers already resolved the real client. Reading X-Forwarded-For here
+        # would trust whatever the visitor typed into it.
+        client_ip = request.client.host if request.client else "unknown"
         now = time.monotonic()
         cutoff = now - PUBLIC_RATE_LIMIT_WINDOW_SECONDS
         key = (bucket, client_ip)
@@ -265,6 +279,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         recent.append(now)
         public_rate_hits[key] = recent
+        if len(public_rate_hits) > PUBLIC_MAX_TRACKED_CLIENTS:
+            for old_key in [k for k, hits in public_rate_hits.items() if hits[-1] <= cutoff]:
+                del public_rate_hits[old_key]
+
+    public_jobs = threading.BoundedSemaphore(PUBLIC_MAX_JOBS)
+
+    @contextmanager
+    def public_job() -> Iterator[None]:
+        """Limits how much memory and CPU visitors can use at once. Extra requests get a 503."""
+        if not public_jobs.acquire(blocking=False):
+            raise HTTPException(
+                status_code=503,
+                detail="The converter is busy. Please try again in a few seconds.",
+                headers={"Retry-After": "5"},
+            )
+        try:
+            yield
+        finally:
+            public_jobs.release()
 
     # --- Health, Root & Public Zero-Login Converter ---
 
@@ -338,22 +371,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             limit=6 if infer_missing_taps else PUBLIC_RATE_LIMIT_REQUESTS,
         )
         content = read_upload(file)
-        try:
-            patterns, _ = load_all_patterns(
-                cfg.gtfs_cache_dir, refresh=False, today=cfg.today_local()
-            )
-        except GTFSError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
-
-        gtfs_zip_path = (cfg.gtfs_cache_dir / "GTFS.zip") if infer_missing_taps else None
-        return parse_arc_csv_stateless(
-            content,
-            patterns,
-            source_name=file.filename or "uploaded_arc.csv",
-            auto_pick_first=auto_pick_first,
-            infer_missing_taps=infer_missing_taps,
-            gtfs_zip_path=gtfs_zip_path,
-        )
+        with public_job():
+            try:
+                # Visitors must never start the 22 MB feed download; the owner's syncs refresh it.
+                patterns, _ = load_all_patterns(
+                    cfg.gtfs_cache_dir, today=cfg.today_local(), allow_download=False
+                )
+                return parse_arc_csv_stateless(
+                    content,
+                    patterns,
+                    source_name=file.filename or "uploaded_arc.csv",
+                    auto_pick_first=auto_pick_first,
+                    infer_missing_taps=infer_missing_taps,
+                    gtfs_zip_path=(
+                        cfg.gtfs_cache_dir / "GTFS.zip" if infer_missing_taps else None
+                    ),
+                )
+            except GTFSError as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+            except csv.Error as exc:
+                raise HTTPException(
+                    status_code=400, detail="This file is not a readable CSV export."
+                ) from exc
 
     @app.post("/api/public/render-png")
     def api_public_render_png(
@@ -362,8 +401,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> Response:
         """Stateless Matplotlib-style PNG calendar renderer for the public /try tool."""
         enforce_public_rate_limit(request)
-        payload = build_month_calendar_payload_from_rides(body.rides, body.year, body.month)
-        png_bytes = render_calendar_png(payload)
+        if len({(r.route, r.direction) for r in body.rides}) > PUBLIC_MAX_PNG_ROUTES:
+            raise HTTPException(
+                status_code=400, detail=f"Too many routes (maximum {PUBLIC_MAX_PNG_ROUTES})."
+            )
+        with public_job():
+            payload = build_month_calendar_payload_from_rides(
+                [r.model_dump() for r in body.rides], body.year, body.month
+            )
+            png_bytes = render_calendar_png(payload)
         filename = f"{body.year:04d}_{body.month:02d}.png"
         return Response(
             content=png_bytes,
