@@ -9,6 +9,7 @@ import {
   textLuminance,
 } from "./calendar.js";
 import {
+  STORAGE_KEY,
   applyExitSuggestion,
   clearLedgerStorage,
   createLedger,
@@ -47,6 +48,49 @@ function showToast(msg) {
   el.classList.remove("hidden");
   clearTimeout(showToast._t);
   showToast._t = setTimeout(() => el.classList.add("hidden"), 3800);
+}
+
+const plural = (n, noun) => `${n} ${noun}${n === 1 ? "" : "s"}`;
+
+function ownRideCount() {
+  if (uiState.ledger.isSampleDataset) return 0;
+  return uiState.ledger.rides.filter((r) => r.status !== "deleted").length;
+}
+
+/** An empty ledger that may replace the current save. Fill it first, then swap it in. */
+function emptyReplacement() {
+  return { ...createLedger(), revision: uiState.ledger.revision, saveError: uiState.ledger.saveError };
+}
+
+/** Saves and redraws. Claims success only if the browser really stored the change. */
+function commit(successMessage) {
+  const saved = saveLedgerToStorage(uiState.ledger);
+  if (uiState.ledger.saveError === "conflict") {
+    uiState.ledger = loadLedgerFromStorage();
+    renderAll();
+    showToast("Your rides changed in another tab, so this change was not saved. Please try again.");
+    return;
+  }
+  renderAll();
+  showToast(saved ? successMessage : "Not saved. See the warning above.");
+}
+
+function renderSaveWarning() {
+  const { saveError, setAside } = uiState.ledger;
+  let text = "";
+  if (saveError === "storage") {
+    text =
+      "Your rides are not being saved: this browser is out of storage space or blocks it for this site. " +
+      "Export your rides to CSV before you close this page.";
+  } else if (saveError === "unreadable") {
+    text =
+      "The rides saved in this browser could not be read. They were left untouched, so nothing new can be saved here.";
+  } else if (setAside) {
+    text =
+      "The rides saved in this browser could not be read. They were set aside, not deleted, and this list starts empty.";
+  }
+  $("save-warning-banner").textContent = text;
+  $("save-warning-banner").classList.toggle("hidden", !text);
 }
 
 function escapeHtml(str) {
@@ -110,17 +154,11 @@ async function handleUploadedFiles(fileList) {
       files.map(async (f) => ({ name: f.name, text: await f.text() }))
     );
 
-    // If the visitor was exploring synthetic sample data, replace it cleanly with their own CSVs
-    const replacedSample = uiState.ledger.isSampleDataset && uiState.ledger.rides.length > 0;
-    if (replacedSample) {
-      clearLedgerStorage(uiState.ledger);
-      uiState.selectedMonth = null;
-      uiState.routeFilter = null;
-    }
-
-    const opts = getImportOptions();
-    const res = ingestCsvFiles(uiState.ledger, texts, patterns, {
-      ...opts,
+    // A visitor's own CSVs replace the synthetic sample, but only once they have been read.
+    const replacesSample = uiState.ledger.isSampleDataset && uiState.ledger.rides.length > 0;
+    const target = replacesSample ? emptyReplacement() : uiState.ledger;
+    const res = ingestCsvFiles(target, texts, patterns, {
+      ...getImportOptions(),
       source: "csv_upload",
       isSample: false,
     });
@@ -132,27 +170,30 @@ async function handleUploadedFiles(fileList) {
       return;
     }
 
-    saveLedgerToStorage(uiState.ledger);
     showParseLog(
-      `Processed ${files.length} CSV${files.length === 1 ? "" : "s"} (${res.addedCount} new, ${res.upgradedCount} upgraded, ${res.skippedCount} skipped)`,
+      `Processed ${plural(files.length, "CSV")} (${res.addedCount} new, ${res.upgradedCount} upgraded, ${res.skippedCount} skipped)`,
       res.summaryText,
       false
     );
-
-    const months = listMonths(uiState.ledger);
-    if (months.length > 0 && (!uiState.selectedMonth || replacedSample)) {
-      uiState.selectedMonth = months[0].month;
+    if (res.addedCount + res.upgradedCount + res.skippedCount === 0) {
+      showToast("No rides found in that file. Nothing was changed.");
+      return;
     }
-    renderAll();
 
-    if (replacedSample) {
-      showToast(`Replaced sample data with ${res.addedCount} ride${res.addedCount === 1 ? "" : "s"} from your CSV.`);
+    uiState.ledger = target;
+    if (replacesSample) {
+      uiState.selectedMonth = null;
+      uiState.routeFilter = null;
+    }
+
+    if (replacesSample) {
+      commit(`Replaced sample data with ${plural(res.addedCount, "ride")} from your CSV.`);
     } else if (res.upgradedCount > 0) {
-      showToast(`Added ${res.addedCount}, upgraded ${res.upgradedCount} in-progress ride${res.upgradedCount === 1 ? "" : "s"}.`);
+      commit(`Added ${res.addedCount}, upgraded ${plural(res.upgradedCount, "in-progress ride")}.`);
     } else if (res.addedCount > 0) {
-      showToast(`Loaded ${res.addedCount} new ride${res.addedCount === 1 ? "" : "s"} (${res.skippedCount} duplicates skipped).`);
+      commit(`Loaded ${plural(res.addedCount, "new ride")} (${res.skippedCount} duplicates skipped).`);
     } else {
-      showToast(`All ${res.skippedCount} ride${res.skippedCount === 1 ? "" : "s"} already in browser (edits preserved).`);
+      commit(`All ${plural(res.skippedCount, "ride")} already in browser (edits preserved).`);
     }
   } catch (err) {
     showToast(err.message || "Failed to parse CSV.");
@@ -162,6 +203,16 @@ async function handleUploadedFiles(fileList) {
 }
 
 async function loadSampleDataset() {
+  const own = ownRideCount();
+  if (
+    own > 0 &&
+    !window.confirm(
+      `Replace your ${plural(own, "saved ride")} with sample data? Your rides exist only in this browser and cannot be recovered.`
+    )
+  ) {
+    return;
+  }
+
   const btns = [$("try-sample-btn"), $("reload-sample-btn")];
   for (const b of btns) if (b) b.disabled = true;
   $("shift-warning-banner").classList.add("hidden");
@@ -176,9 +227,9 @@ async function loadSampleDataset() {
     }
     const csvText = await csvResp.text();
 
-    clearLedgerStorage(uiState.ledger);
+    const sample = emptyReplacement();
     const res = ingestCsvFiles(
-      uiState.ledger,
+      sample,
       [{ name: "sample_arc_export.csv", text: csvText }],
       patterns,
       {
@@ -190,18 +241,15 @@ async function loadSampleDataset() {
       }
     );
 
-    saveLedgerToStorage(uiState.ledger);
-    const months = listMonths(uiState.ledger);
-    uiState.selectedMonth = months[0]?.month || null;
+    uiState.ledger = sample;
+    uiState.selectedMonth = null;
     uiState.routeFilter = null;
-
     showParseLog(
       `Loaded synthetic sample dataset (${res.addedCount} rides across Oct–Nov 2025)`,
       res.summaryText,
       false
     );
-    renderAll();
-    showToast(`Loaded ${res.addedCount} synthetic sample rides — ${res.disambiguateCount + res.reviewCount} items ready in review queue.`);
+    commit(`Loaded ${res.addedCount} synthetic sample rides — ${res.disambiguateCount + res.reviewCount} items ready in review queue.`);
   } catch (err) {
     showToast(err.message || "Could not load sample data.");
   } finally {
@@ -240,6 +288,7 @@ function renderAll() {
     $("topbar-meta").textContent = "Edmonton Arc Card & ETS GTFS Trip Reconstructor";
   }
 
+  renderSaveWarning();
   renderQueue();
 
   const months = listMonths(uiState.ledger);
@@ -551,7 +600,14 @@ $("close-output-btn").addEventListener("click", () => {
 });
 
 $("clear-data-btn").addEventListener("click", () => {
-  clearLedgerStorage(uiState.ledger);
+  const own = ownRideCount();
+  if (
+    own > 0 &&
+    !window.confirm(`Delete all ${plural(own, "ride")} saved in this browser? This cannot be undone.`)
+  ) {
+    return;
+  }
+  const cleared = clearLedgerStorage(uiState.ledger);
   uiState.selectedMonth = null;
   uiState.routeFilter = null;
   uiState.hasParseLog = false;
@@ -559,7 +615,7 @@ $("clear-data-btn").addEventListener("click", () => {
   $("toggle-log-btn").classList.add("hidden");
   $("shift-warning-banner").classList.add("hidden");
   renderAll();
-  showToast("Cleared browser ride data.");
+  showToast(cleared ? "Cleared browser ride data." : "This browser refused to clear its saved data.");
 });
 
 document.addEventListener("click", (e) => {
@@ -580,28 +636,20 @@ document.addEventListener("click", (e) => {
     const rt = actionEl.getAttribute("data-route");
     const dr = actionEl.getAttribute("data-dir");
     disambiguateRide(uiState.ledger, rideId, rt, dr, uiState.patterns);
-    saveLedgerToStorage(uiState.ledger);
-    renderAll();
-    showToast(`Confirmed ${rt} (${dr}).`);
+    commit(`Confirmed ${rt} (${dr}).`);
   } else if (action === "apply-suggestion") {
     const updated = applyExitSuggestion(uiState.ledger, rideId, uiState.patterns);
-    saveLedgerToStorage(uiState.ledger);
-    renderAll();
     if (updated) {
-      showToast(`Applied ${updated.route} (${updated.direction}) → ${updated.exit_stop}.`);
+      commit(`Applied ${updated.route} (${updated.direction}) → ${updated.exit_stop}.`);
     }
   } else if (action === "edit-ride") {
     openRideModal(rideId);
   } else if (action === "delete-ride") {
     softDeleteRide(uiState.ledger, rideId, "Deleted from review queue", uiState.patterns);
-    saveLedgerToStorage(uiState.ledger);
-    renderAll();
-    showToast("Phantom tap deleted (protected across re-uploads).");
+    commit("Phantom tap deleted (protected across re-uploads).");
   } else if (action === "restore-ride") {
     restoreRide(uiState.ledger, rideId, uiState.patterns);
-    saveLedgerToStorage(uiState.ledger);
-    renderAll();
-    showToast("Ride restored.");
+    commit("Ride restored.");
   }
 });
 
@@ -714,20 +762,27 @@ $("ride-edit-form").addEventListener("submit", (e) => {
     },
     uiState.patterns
   );
-  saveLedgerToStorage(uiState.ledger);
   $("ride-modal").close();
-  renderAll();
-  showToast("Ride saved locally.");
+  commit("Ride saved locally.");
 });
 
 $("modal-delete-btn").addEventListener("click", () => {
   const rideId = Number($("edit-ride-id").value);
   const note = $("edit-note").value.trim() || "Manually deleted";
   softDeleteRide(uiState.ledger, rideId, note, uiState.patterns);
-  saveLedgerToStorage(uiState.ledger);
   $("ride-modal").close();
+  commit("Ride soft-deleted (protected across re-uploads).");
+});
+
+// Another tab changed the rides: show its version now instead of colliding with it on the next save.
+window.addEventListener("storage", (e) => {
+  if (e.key !== null && e.key !== STORAGE_KEY) return;
+  if ($("ride-modal").open) {
+    $("ride-modal").close();
+    showToast("Your rides changed in another tab. Please make this edit again.");
+  }
+  uiState.ledger = loadLedgerFromStorage();
   renderAll();
-  showToast("Ride soft-deleted (protected across re-uploads).");
 });
 
 /* --- Bootstrap --- */

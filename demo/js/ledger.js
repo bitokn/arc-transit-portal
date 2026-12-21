@@ -14,6 +14,8 @@ import {
 
 export const MAX_NORMAL_RIDE_SECONDS = 3 * 3600;
 export const STORAGE_KEY = "arc_transit_portal_demo_v1";
+const STORAGE_VERSION = 1;
+const UNREADABLE_PREFIX = `${STORAGE_KEY}_unreadable_`;
 
 export function makeRawTapKey(rawEntryStop, rawEntryTime, rawExitStop, rawExitTime) {
   const entryNorm = normalizeStopName(rawEntryStop);
@@ -208,6 +210,9 @@ export function createLedger(initialRides = [], isSampleDataset = false) {
     rides,
     nextId,
     isSampleDataset: Boolean(isSampleDataset),
+    revision: 0, // number of the last save this ledger is based on; see saveLedgerToStorage
+    saveError: null, // why the last save failed; see saveLedgerToStorage
+    setAside: false, // true when unreadable saved data was moved out of the way on load
   };
 }
 
@@ -241,8 +246,18 @@ export function refreshQueueAnalysis(ledger, patterns) {
  * Parses and merges one or more Arc CSV files into the client-side ledger.
  * Preserves manual edits & soft-deletes across overlapping uploads, upgrades in-progress rides
  * in-place when exit taps arrive, and guards against myarc.ca's ±1h timestamp shift bug.
+ * All or nothing: if any file is blocked or unreadable, the ledger is left exactly as it was.
  */
-export function ingestCsvFiles(
+export function ingestCsvFiles(ledger, files, patterns, options = {}) {
+  const draft = { ...ledger, rides: ledger.rides.map((ride) => ({ ...ride })) };
+  const result = ingestIntoDraft(draft, files, patterns, options);
+  if (result.status === "ok") {
+    Object.assign(ledger, draft);
+  }
+  return result;
+}
+
+function ingestIntoDraft(
   ledger,
   files,
   patterns,
@@ -304,14 +319,14 @@ export function ingestCsvFiles(
       const msg =
         `Blocked import (${pf.name}): timestamps appear shifted by ${sign}${shiftMinutes} minutes ` +
         `compared to your saved rides (known myarc.ca timezone export bug). ` +
-        `No rides were written from this file to prevent duplicates. Check "Allow ±1h timestamp shift" to override.`;
+        `Nothing was imported, to prevent duplicates. Check "Allow ±1h timestamp shift" to override.`;
       return {
         status: "warning",
         shiftMinutes,
-        addedCount: totalAdded,
-        upgradedCount: totalUpgraded,
-        skippedCount: totalSkipped,
-        inferredCount: totalInferred,
+        addedCount: 0,
+        upgradedCount: 0,
+        skippedCount: 0,
+        inferredCount: 0,
         disambiguateCount: countByStatus(ledger.rides, ["needs_disambiguation"]),
         reviewCount: countByStatus(ledger.rides, ["needs_review", "incomplete"]),
         warnings: allWarnings,
@@ -640,50 +655,97 @@ export function ridesToCsvString(rides) {
   return lines.join("\n") + "\n";
 }
 
-export function saveLedgerToStorage(ledger, storage = globalThis.localStorage) {
-  if (!storage) return false;
+/** localStorage, or null where the browser blocks it (reading the property can itself throw). */
+function browserStorage() {
   try {
+    return globalThis.localStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** Reads a save made by this version of the page. Returns null for anything else. */
+function parseSaved(raw) {
+  try {
+    const parsed = JSON.parse(raw);
+    const saved = Array.isArray(parsed) ? { rides: parsed } : parsed;
+    const readable =
+      (saved?.version ?? STORAGE_VERSION) === STORAGE_VERSION &&
+      Array.isArray(saved?.rides) &&
+      saved.rides.every((ride) => ride !== null && typeof ride === "object");
+    return readable ? { ...saved, revision: Number(saved.revision) || 0 } : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Saves the ledger. Returns false when nothing was written, with the reason in ledger.saveError:
+ *   "conflict"   - another tab saved or cleared the rides since this ledger was loaded
+ *   "storage"    - the browser refused: storage is full or blocked
+ *   "unreadable" - the existing save could not be read or set aside, so it must not be replaced
+ */
+export function saveLedgerToStorage(ledger, storage = browserStorage()) {
+  if (ledger.saveError === "unreadable") return false;
+  try {
+    const raw = storage.getItem(STORAGE_KEY);
+    const savedRevision = raw ? parseSaved(raw)?.revision : 0;
+    if (savedRevision !== ledger.revision) {
+      ledger.saveError = "conflict";
+      return false;
+    }
     storage.setItem(
       STORAGE_KEY,
       JSON.stringify({
-        version: 1,
+        version: STORAGE_VERSION,
+        revision: ledger.revision + 1,
         isSampleDataset: Boolean(ledger.isSampleDataset),
         rides: ledger.rides,
       })
     );
+    ledger.revision += 1;
+    ledger.saveError = null;
     return true;
   } catch {
+    ledger.saveError = "storage";
     return false;
   }
 }
 
-export function loadLedgerFromStorage(storage = globalThis.localStorage) {
-  if (!storage) return createLedger();
+/** Loads the saved ledger. A save that cannot be read is moved aside, never overwritten. */
+export function loadLedgerFromStorage(storage = browserStorage()) {
+  let raw;
   try {
-    const raw = storage.getItem(STORAGE_KEY);
-    if (!raw) return createLedger();
-    const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) {
-      return createLedger(parsed, false);
-    }
-    if (parsed && Array.isArray(parsed.rides)) {
-      return createLedger(parsed.rides, Boolean(parsed.isSampleDataset));
-    }
+    raw = storage.getItem(STORAGE_KEY);
   } catch {
-    // Ignore malformed storage
+    return { ...createLedger(), saveError: "storage" };
   }
-  return createLedger();
+  if (!raw) return createLedger();
+
+  const saved = parseSaved(raw);
+  if (saved) {
+    return { ...createLedger(saved.rides, saved.isSampleDataset), revision: saved.revision };
+  }
+  try {
+    storage.setItem(`${UNREADABLE_PREFIX}${Date.now()}`, raw);
+    storage.removeItem(STORAGE_KEY);
+    return { ...createLedger(), setAside: true };
+  } catch {
+    return { ...createLedger(), saveError: "unreadable" };
+  }
 }
 
-export function clearLedgerStorage(ledger, storage = globalThis.localStorage) {
-  ledger.rides = [];
-  ledger.nextId = 1;
-  ledger.isSampleDataset = false;
-  if (storage) {
-    try {
-      storage.removeItem(STORAGE_KEY);
-    } catch {
-      // Ignore
+/** Erases every ride from memory and from the browser. Returns false if the browser refused. */
+export function clearLedgerStorage(ledger, storage = browserStorage()) {
+  Object.assign(ledger, createLedger());
+  try {
+    storage.removeItem(STORAGE_KEY);
+    for (const key of Object.keys(storage)) {
+      if (key.startsWith(UNREADABLE_PREFIX)) storage.removeItem(key);
     }
+    return true;
+  } catch {
+    ledger.saveError = "storage";
+    return false;
   }
 }
