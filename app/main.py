@@ -6,9 +6,11 @@ import csv
 import datetime as dt
 import io
 import logging
+import re
 import secrets
 import time
 from collections import defaultdict
+from html import escape
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +52,9 @@ PUBLIC_RATE_LIMIT_REQUESTS = 30
 PUBLIC_RATE_LIMIT_WINDOW_SECONDS = 60.0
 PUBLIC_MAX_PNG_RIDES = 500
 
+# Google's error codes look like "access_denied". Anything else in ?error= did not come from Google.
+_OAUTH_ERROR_CODE = re.compile(r"[a-z_]{1,64}")
+
 
 class FetchSyncRequest(BaseModel):
     date_from: str | None = None
@@ -83,6 +88,20 @@ class PublicRenderPngRequest(BaseModel):
     year: int = Field(..., ge=2000, le=2100)
     month: int = Field(..., ge=1, le=12)
     rides: list[dict[str, Any]] = Field(default_factory=list, max_length=PUBLIC_MAX_PNG_RIDES)
+
+
+def _message_page(
+    title: str, text: str, *links: tuple[str, str], status_code: int
+) -> HTMLResponse:
+    """Small HTML page. Every value is escaped here, so callers can pass outside text safely."""
+    link_html = "".join(
+        f'<p><a href="{escape(href)}">{escape(label)}</a></p>' for href, label in links
+    )
+    return HTMLResponse(
+        f'<!doctype html><html lang="en"><meta charset="utf-8"><title>{escape(title)}</title>'
+        f"<h1>{escape(title)}</h1><p>{escape(text)}</p>{link_html}</html>",
+        status_code=status_code,
+    )
 
 
 def _parse_optional_date(raw: str | None) -> dt.date | None:
@@ -384,8 +403,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         error: str | None = None,
     ) -> Response:
         if error:
-            return HTMLResponse(
-                f"<h1>Sign-in cancelled</h1><p>Google returned: {error}</p><p><a href='/'>Back to portal</a></p>",
+            code_shown = error if _OAUTH_ERROR_CODE.fullmatch(error) else "unknown_error"
+            return _message_page(
+                "Sign-in cancelled",
+                f"Google returned: {code_shown}",
+                ("/", "Back to portal"),
                 status_code=400,
             )
         if not code or not state:
@@ -395,10 +417,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             user = await auth.complete_google_callback(request, code, state)
         except HTTPException as exc:
             if exc.status_code == 403:
-                return HTMLResponse(
-                    f"<h1>Access Restricted</h1><p>{exc.detail}</p>"
-                    f"<p>Want to convert your own Arc CSV without signing in? <a href='/try'>Use the public CSV converter</a>.</p>"
-                    f"<p><a href='/'>Back</a></p>",
+                return _message_page(
+                    "Access Restricted",
+                    str(exc.detail),
+                    ("/try", "Convert your own Arc CSV without signing in"),
+                    ("/", "Back"),
                     status_code=403,
                 )
             raise
