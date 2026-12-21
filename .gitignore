@@ -18,9 +18,12 @@ venv/
 *.db-shm
 *.sqlite
 *.sqlite3
-data/
+/data/
 gtfs_cache/
 *.csv
+!demo/data/
+!demo/data/*.csv
+!demo/data/*.json
 *.png
 *legacy*data*.json
 transaction_export*.csv
