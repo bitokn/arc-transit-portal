@@ -135,7 +135,11 @@ class Database:
 
     @contextmanager
     def batch(self) -> Iterator[sqlite3.Connection]:
-        """Groups multiple DB operations in a single SQLite transaction on this thread."""
+        """Groups multiple DB operations in a single SQLite transaction on this thread.
+
+        Takes the write lock up front, so what a sync reads stays true until it writes. Two
+        syncs at once (two tabs, or the web app and the CLI) run one after the other.
+        """
         existing = getattr(self._local, "conn", None)
         if existing is not None:
             yield existing
@@ -143,6 +147,7 @@ class Database:
         conn = self._connect()
         self._local.conn = conn
         try:
+            conn.execute("BEGIN IMMEDIATE")
             yield conn
             conn.commit()
         except Exception:

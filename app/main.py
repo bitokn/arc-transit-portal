@@ -33,6 +33,13 @@ from app.legacy_import import (
     import_legacy_bundle_json,
     import_legacy_month_csv,
 )
+from app.limits import (
+    FORM_OVERHEAD_BYTES,
+    MAX_OTHER_BODY_BYTES,
+    MAX_UPLOAD_BYTES,
+    BodyLimitMiddleware,
+    read_upload,
+)
 from app.sync_service import (
     check_myarc_cooldown,
     clear_myarc_cooldown,
@@ -47,7 +54,7 @@ from app.widget import build_widget_payload, render_widget_calendar_strip_png
 logger = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).parent / "static"
 
-PUBLIC_MAX_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB max per CSV upload
+PUBLIC_MAX_UPLOAD_BYTES = MAX_UPLOAD_BYTES
 PUBLIC_RATE_LIMIT_REQUESTS = 30
 PUBLIC_RATE_LIMIT_WINDOW_SECONDS = 60.0
 PUBLIC_MAX_PNG_RIDES = 500
@@ -164,6 +171,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         title="Arc Transit Portal",
         description="Private Edmonton Arc Card & ETS GTFS trip reconstruction portal",
         version="1.0.0",
+    )
+    upload_paths = ("/api/public/parse", "/api/sync/upload", "/api/import/legacy")
+    app.add_middleware(
+        BodyLimitMiddleware,
+        default=MAX_OTHER_BODY_BYTES,
+        by_path=dict.fromkeys(upload_paths, MAX_UPLOAD_BYTES + FORM_OVERHEAD_BYTES),
     )
     app.state.settings = cfg
     app.state.db = db
@@ -309,8 +322,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             },
         )
 
+    # Upload endpoints are plain functions on purpose: FastAPI runs them in a worker thread, so a
+    # long import cannot freeze the server for everyone else.
     @app.post("/api/public/parse")
-    async def api_public_parse(
+    def api_public_parse(
         request: Request,
         file: UploadFile = File(...),
         auto_pick_first: bool = Form(False),
@@ -322,14 +337,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             bucket="infer" if infer_missing_taps else "default",
             limit=6 if infer_missing_taps else PUBLIC_RATE_LIMIT_REQUESTS,
         )
-        content = await file.read(PUBLIC_MAX_UPLOAD_BYTES + 1)
-        if not content:
-            raise HTTPException(status_code=400, detail="Uploaded CSV file is empty.")
-        if len(content) > PUBLIC_MAX_UPLOAD_BYTES:
-            raise HTTPException(
-                status_code=413,
-                detail="CSV file is too large (maximum 5 MB).",
-            )
+        content = read_upload(file)
         try:
             patterns, _ = load_all_patterns(
                 cfg.gtfs_cache_dir, refresh=False, today=cfg.today_local()
@@ -338,10 +346,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
         gtfs_zip_path = (cfg.gtfs_cache_dir / "GTFS.zip") if infer_missing_taps else None
-        from starlette.concurrency import run_in_threadpool
-
-        return await run_in_threadpool(
-            parse_arc_csv_stateless,
+        return parse_arc_csv_stateless(
             content,
             patterns,
             source_name=file.filename or "uploaded_arc.csv",
@@ -502,16 +507,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"run": run}
 
     @app.post("/api/sync/upload")
-    async def api_sync_upload(
+    def api_sync_upload(
         file: UploadFile = File(...),
         refresh_gtfs: bool = Form(False),
         auto_pick_first: bool = Form(False),
         allow_time_shift: bool = Form(False),
         user: dict[str, Any] = Depends(current_user),
     ) -> dict[str, Any]:
-        content = await file.read()
-        if not content:
-            raise HTTPException(status_code=400, detail="Uploaded CSV file is empty.")
+        content = read_upload(file)
         run = ingest_arc_csv(
             db,
             cfg,
@@ -757,14 +760,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # --- Legacy Importer ---
 
     @app.post("/api/import/legacy")
-    async def api_import_legacy(
+    def api_import_legacy(
         file: UploadFile = File(...),
         kind: str = Form("auto"),
         user: dict[str, Any] = Depends(current_user),
     ) -> dict[str, Any]:
-        content = await file.read()
-        if not content:
-            raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+        content = read_upload(file)
         fname = (file.filename or "").lower()
 
         run_id = db.create_sync_run(

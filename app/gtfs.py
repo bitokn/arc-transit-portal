@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import csv
 import datetime as dt
+import fcntl
 import io
 import json
 import logging
@@ -16,6 +17,7 @@ import os
 import time
 import zipfile
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
@@ -213,6 +215,15 @@ def build_patterns_data(zip_path: Path) -> dict:
     }
 
 
+@contextmanager
+def _cache_lock(cache_dir: Path) -> Iterator[None]:
+    """Lets one sync at a time, in any process, download or rebuild the cache. Others then use it."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    with open(cache_dir / ".lock", "w") as lock_file:
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
+        yield
+
+
 def load_all_patterns(
     cache_dir: Path,
     *,
@@ -221,6 +232,19 @@ def load_all_patterns(
     feed_url: str = FEED_URL,
 ) -> tuple[list[RoutePattern], dict]:
     """Loads cached bus patterns (rebuilding if GTFS feed version changed) + hardcoded LRT lines."""
+    with _cache_lock(cache_dir):
+        data = _load_pattern_data(cache_dir, refresh=refresh, today=today, feed_url=feed_url)
+    patterns = [
+        RoutePattern.create(t["route"], t["dir"], t["stops"], is_lrt=False)
+        for t in data.get("trips", [])
+    ]
+    patterns.extend(build_lrt_patterns())
+    return patterns, data
+
+
+def _load_pattern_data(
+    cache_dir: Path, *, refresh: bool, today: dt.date | None, feed_url: str
+) -> dict:
     zip_path = ensure_feed(cache_dir, refresh=refresh, today=today, feed_url=feed_url)
     info = read_feed_info(zip_path)
     version = info.get("feed_version", "")
@@ -242,12 +266,7 @@ def load_all_patterns(
             json.dump(data, f)
         os.replace(tmp_json, patterns_path)
 
-    patterns = [
-        RoutePattern.create(t["route"], t["dir"], t["stops"], is_lrt=False)
-        for t in data.get("trips", [])
-    ]
-    patterns.extend(build_lrt_patterns())
-    return patterns, data
+    return data
 
 
 def get_cache_status(cache_dir: Path, today: dt.date | None = None) -> GTFSCacheStatus:
