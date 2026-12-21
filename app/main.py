@@ -155,6 +155,8 @@ def _rides_to_csv_bytes(rides: list[dict[str, Any]]) -> bytes:
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings or load_settings()
+    if cfg.myarc_email and not cfg.myarc_owner_emails and not cfg.allow_dev_auth:
+        logger.warning("MYARC_OWNER_EMAILS is not set, so nobody can start a myarc.ca sync.")
     db = Database(cfg.db_path)
     auth = AuthManager(cfg, db)
 
@@ -431,8 +433,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return resp
 
     @app.post("/auth/dev-login")
-    def auth_dev_login(response: Response) -> dict[str, Any]:
-        if not cfg.allow_dev_auth:
+    def auth_dev_login(request: Request, response: Response) -> dict[str, Any]:
+        # A forwarded request came through a proxy, so this server is exposed whatever BASE_URL says.
+        if not cfg.allow_dev_auth or "x-forwarded-for" in request.headers:
             raise HTTPException(status_code=403, detail="Dev auth is disabled.")
         user = db.upsert_user(cfg.dev_auth_email, display_name="Local Owner")
         auth.set_session_cookie(response, user)

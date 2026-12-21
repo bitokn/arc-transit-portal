@@ -42,6 +42,9 @@ class AuthManager:
             return False
         return norm in self.settings.allowed_google_emails
 
+    def _is_dev_user(self, email: str) -> bool:
+        return self.settings.allow_dev_auth and email == self.settings.dev_auth_email
+
     def build_google_login_redirect(self, response: Response) -> str:
         """Creates PKCE verifier + signed state cookie and returns Google OAuth authorize URL."""
         if not self.settings.google_oauth_configured:
@@ -172,7 +175,7 @@ class AuthManager:
         if not user:
             return None
         # Re-verify allowlist on every request so revoking an email takes effect immediately
-        if not self.settings.allow_dev_auth and not self.is_email_allowed(user["email"]):
+        if not (self.is_email_allowed(user["email"]) or self._is_dev_user(user["email"])):
             return None
         return user
 
@@ -194,10 +197,8 @@ class AuthManager:
             return False
         if self.settings.myarc_owner_emails:
             return email in self.settings.myarc_owner_emails
-        # Backwards-compatible default when MYARC_OWNER_EMAILS is unset: allow listed emails
-        if self.settings.allow_dev_auth and email == self.settings.dev_auth_email:
-            return True
-        return email in self.settings.allowed_google_emails
+        # No owner configured: nobody may use the stored myarc.ca login, except the local dev user.
+        return self._is_dev_user(email)
 
     def require_myarc_owner(self, request: Request) -> dict[str, Any]:
         user = self.require_user(request)

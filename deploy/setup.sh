@@ -31,7 +31,9 @@ if [ ! -f "${APP_DIR}/.env" ]; then
     sudo cp "${STAGE_DIR}/.env" "${APP_DIR}/.env"
   else
     sudo cp "${STAGE_DIR}/.env.example" "${APP_DIR}/.env"
-    echo "NOTE: Created starter ${APP_DIR}/.env from .env.example — fill in secrets before starting!"
+    APP_SECRET="$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')"
+    sudo sed -i "s|^APP_SECRET_KEY=.*|APP_SECRET_KEY=${APP_SECRET}|" "${APP_DIR}/.env"
+    echo "NOTE: Created starter ${APP_DIR}/.env with a fresh APP_SECRET_KEY. Fill in the rest before signing in."
   fi
   sudo chmod 600 "${APP_DIR}/.env"
 fi
