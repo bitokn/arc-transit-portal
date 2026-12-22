@@ -6,9 +6,10 @@ import datetime as dt
 import json
 import sqlite3
 import threading
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 from app.ride_rules import edited, status_from_data
 from app.transit import normalize_stop_name
@@ -29,80 +30,96 @@ def make_raw_tap_key(
     return f"{entry_norm}|{raw_entry_time}|{exit_norm}|{raw_exit_time or ''}"
 
 
-SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS users (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    email TEXT NOT NULL UNIQUE,
-    google_sub TEXT,
-    display_name TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL,
-    last_login_at TEXT NOT NULL
-);
+_V1_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        email TEXT NOT NULL UNIQUE,
+        google_sub TEXT,
+        display_name TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        last_login_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS rides (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        raw_entry_stop TEXT NOT NULL,
+        raw_entry_time TEXT NOT NULL,
+        raw_exit_stop TEXT,
+        raw_exit_time TEXT,
+        service_type TEXT NOT NULL DEFAULT '',
+        raw_tap_key TEXT NOT NULL,
+        route TEXT,
+        direction TEXT,
+        entry_stop TEXT NOT NULL,
+        exit_stop TEXT,
+        start_time TEXT NOT NULL,
+        end_time TEXT,
+        duration_seconds INTEGER,
+        is_guessed INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL,
+        candidate_routes_json TEXT,
+        suggested_exit_json TEXT,
+        review_reason TEXT,
+        note TEXT NOT NULL DEFAULT '',
+        is_manually_edited INTEGER NOT NULL DEFAULT 0,
+        source TEXT NOT NULL DEFAULT 'arc_fetch',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(user_id, raw_tap_key)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_rides_user_start ON rides(user_id, start_time)",
+    "CREATE INDEX IF NOT EXISTS idx_rides_user_status ON rides(user_id, status)",
+    "CREATE INDEX IF NOT EXISTS idx_rides_user_raw_entry ON rides(user_id, raw_entry_time)",
+    """
+    CREATE TABLE IF NOT EXISTS sync_runs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        started_at TEXT NOT NULL,
+        finished_at TEXT,
+        trigger_type TEXT NOT NULL,
+        date_from TEXT,
+        date_to TEXT,
+        source_name TEXT,
+        status TEXT NOT NULL,
+        added_count INTEGER NOT NULL DEFAULT 0,
+        upgraded_count INTEGER NOT NULL DEFAULT 0,
+        skipped_count INTEGER NOT NULL DEFAULT 0,
+        disambiguate_count INTEGER NOT NULL DEFAULT 0,
+        review_count INTEGER NOT NULL DEFAULT 0,
+        summary_text TEXT NOT NULL DEFAULT '',
+        error_message TEXT
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_sync_runs_user_started ON sync_runs(user_id, started_at DESC)",
+    """
+    CREATE TABLE IF NOT EXISTS route_colors (
+        route TEXT PRIMARY KEY,
+        hex_color TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS kv_state (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    )
+    """,
+)
 
-CREATE TABLE IF NOT EXISTS rides (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL REFERENCES users(id),
-    raw_entry_stop TEXT NOT NULL,
-    raw_entry_time TEXT NOT NULL,
-    raw_exit_stop TEXT,
-    raw_exit_time TEXT,
-    service_type TEXT NOT NULL DEFAULT '',
-    raw_tap_key TEXT NOT NULL,
-    route TEXT,
-    direction TEXT,
-    entry_stop TEXT NOT NULL,
-    exit_stop TEXT,
-    start_time TEXT NOT NULL,
-    end_time TEXT,
-    duration_seconds INTEGER,
-    is_guessed INTEGER NOT NULL DEFAULT 0,
-    status TEXT NOT NULL,
-    candidate_routes_json TEXT,
-    suggested_exit_json TEXT,
-    review_reason TEXT,
-    note TEXT NOT NULL DEFAULT '',
-    is_manually_edited INTEGER NOT NULL DEFAULT 0,
-    source TEXT NOT NULL DEFAULT 'arc_fetch',
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    UNIQUE(user_id, raw_tap_key)
-);
 
-CREATE INDEX IF NOT EXISTS idx_rides_user_start ON rides(user_id, start_time);
-CREATE INDEX IF NOT EXISTS idx_rides_user_status ON rides(user_id, status);
-CREATE INDEX IF NOT EXISTS idx_rides_user_raw_entry ON rides(user_id, raw_entry_time);
+def _migrate_v1(conn: sqlite3.Connection) -> None:
+    """Initial schema (idempotent so pre-versioning databases upgrade cleanly)."""
+    for statement in _V1_STATEMENTS:
+        conn.execute(statement)
 
-CREATE TABLE IF NOT EXISTS sync_runs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL REFERENCES users(id),
-    started_at TEXT NOT NULL,
-    finished_at TEXT,
-    trigger_type TEXT NOT NULL,
-    date_from TEXT,
-    date_to TEXT,
-    source_name TEXT,
-    status TEXT NOT NULL,
-    added_count INTEGER NOT NULL DEFAULT 0,
-    upgraded_count INTEGER NOT NULL DEFAULT 0,
-    skipped_count INTEGER NOT NULL DEFAULT 0,
-    disambiguate_count INTEGER NOT NULL DEFAULT 0,
-    review_count INTEGER NOT NULL DEFAULT 0,
-    summary_text TEXT NOT NULL DEFAULT '',
-    error_message TEXT
-);
 
-CREATE INDEX IF NOT EXISTS idx_sync_runs_user_started ON sync_runs(user_id, started_at DESC);
-
-CREATE TABLE IF NOT EXISTS route_colors (
-    route TEXT PRIMARY KEY,
-    hex_color TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS kv_state (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-);
-"""
+MIGRATIONS: tuple[tuple[int, Callable[[sqlite3.Connection], None]], ...] = (
+    (1, _migrate_v1),
+)
+CURRENT_SCHEMA_VERSION: int = MIGRATIONS[-1][0]
 
 
 _CHANGEABLE_COLUMNS = (
@@ -197,8 +214,18 @@ class Database:
             conn.close()
 
     def init_schema(self) -> None:
-        with self.connection() as conn:
-            conn.executescript(SCHEMA_SQL)
+        with self.batch() as conn:
+            version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            if version > CURRENT_SCHEMA_VERSION:
+                raise RuntimeError(
+                    f"Database schema version {version} is newer than this app supports "
+                    f"(version {CURRENT_SCHEMA_VERSION})."
+                )
+            for target_version, migrate in MIGRATIONS:
+                if version < target_version:
+                    migrate(conn)
+                    conn.execute(f"PRAGMA user_version = {target_version}")
+                    version = target_version
 
     # --- Users ---
 
