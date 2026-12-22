@@ -14,9 +14,10 @@ import io
 import json
 import logging
 import os
+import re
 import time
 import zipfile
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -232,25 +233,53 @@ def _patterns_from_data(data: dict) -> list[RoutePattern]:
     return patterns
 
 
-def _archive_snapshot(cache_dir: Path, data: dict) -> None:
-    """Preserves each distinct GTFS pattern snapshot under cache_dir/history/ (~460 KB each)."""
+_SNAPSHOT_NAME_RE = re.compile(r"^(\d{8})_(\d{8})_(.+)\.json$")
+
+
+def _safe_version(version: str) -> str:
+    return (
+        "".join(ch if ch.isalnum() or ch in {"-", "_", "."} else "_" for ch in version.strip())
+        or "unknown"
+    )
+
+
+def _snapshot_path(cache_dir: Path, data: dict) -> Path | None:
     version = str(data.get("feed_version") or "").strip()
     start = str(data.get("feed_start_date") or "").strip()
     end = str(data.get("feed_end_date") or "").strip()
     if not (version or (start and end)):
-        return
-    safe_ver = (
-        "".join(ch if ch.isalnum() or ch in {"-", "_", "."} else "_" for ch in version) or "unknown"
-    )
-    history_dir = cache_dir / "history"
-    history_dir.mkdir(parents=True, exist_ok=True)
-    snap_path = history_dir / f"{start or '00000000'}_{end or '99999999'}_{safe_ver}.json"
+        return None
+    safe_ver = _safe_version(version)
+    return cache_dir / "history" / f"{start or '00000000'}_{end or '99999999'}_{safe_ver}.json"
+
+
+def _parse_snapshot_filename(path: Path) -> tuple[dt.date | None, dt.date | None, str] | None:
+    match = _SNAPSHOT_NAME_RE.match(path.name)
+    if not match:
+        return None
+    start_str, end_str, safe_ver = match.groups()
+    start_date = None if start_str == "00000000" else _parse_feed_date(start_str)
+    if start_str != "00000000" and start_date is None:
+        return None
+    end_date = None if end_str == "99999999" else _parse_feed_date(end_str)
+    if end_str != "99999999" and end_date is None:
+        return None
+    return start_date, end_date, safe_ver
+
+
+def _archive_snapshot(cache_dir: Path, data: dict) -> Path | None:
+    """Preserves each distinct GTFS pattern snapshot under cache_dir/history/ (~460 KB each)."""
+    snap_path = _snapshot_path(cache_dir, data)
+    if snap_path is None:
+        return None
+    snap_path.parent.mkdir(parents=True, exist_ok=True)
     if snap_path.exists():
-        return
-    tmp_path = history_dir / f".{snap_path.name}.part"
+        return snap_path
+    tmp_path = snap_path.parent / f".{snap_path.name}.part"
     with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(data, f)
     os.replace(tmp_path, snap_path)
+    return snap_path
 
 
 @dataclass(frozen=True)
@@ -258,7 +287,8 @@ class TimetableSnapshot:
     feed_version: str
     start_date: dt.date | None
     end_date: dt.date | None
-    patterns: list[RoutePattern]
+    patterns: list[RoutePattern] | None = None
+    source_path: Path | None = None
 
     def covers(self, day: dt.date) -> bool:
         if self.start_date and day < self.start_date:
@@ -269,9 +299,19 @@ class TimetableSnapshot:
 
 
 class TimetableArchive:
-    """Matches each ride against the archived ETS timetable valid on that day."""
+    """Matches each ride against the archived ETS timetable valid on that day.
 
-    def __init__(self, current: TimetableSnapshot, snapshots: list[TimetableSnapshot]) -> None:
+    Archived snapshots stay on disk until a ride date actually needs them, keeping only a
+    small LRU cache of parsed pattern sets in memory.
+    """
+
+    def __init__(
+        self,
+        current: TimetableSnapshot,
+        snapshots: list[TimetableSnapshot],
+        *,
+        max_loaded: int = 2,
+    ) -> None:
         self.current = current
         # Prefer the newest timetable when two archived feeds overlap on transition days.
         self.snapshots = sorted(
@@ -279,13 +319,45 @@ class TimetableArchive:
             key=lambda s: (s.start_date or dt.date.min, s.end_date or dt.date.min, s.feed_version),
             reverse=True,
         )
+        self._max_loaded = max(1, max_loaded)
+        self._loaded: OrderedDict[Path, list[RoutePattern]] = OrderedDict()
+        self._failed: set[Path] = set()
+
+    def _load_snapshot_patterns(self, snap: TimetableSnapshot) -> list[RoutePattern] | None:
+        if snap.patterns is not None:
+            return snap.patterns
+        path = snap.source_path
+        if path is None or path in self._failed:
+            return None
+        cached = self._loaded.get(path)
+        if cached is not None:
+            self._loaded.move_to_end(path)
+            return cached
+        try:
+            snap_data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            logger.warning("Skipping unreadable timetable snapshot %s", path)
+            self._failed.add(path)
+            return None
+        if not isinstance(snap_data, dict) or not isinstance(snap_data.get("trips"), list):
+            logger.warning("Skipping invalid timetable snapshot %s", path)
+            self._failed.add(path)
+            return None
+        patterns = _patterns_from_data(snap_data)
+        self._loaded[path] = patterns
+        while len(self._loaded) > self._max_loaded:
+            self._loaded.popitem(last=False)
+        return patterns
 
     def patterns_for_date(self, day: dt.date) -> tuple[list[RoutePattern], bool]:
         """Returns (patterns, covered_by_timetable) for the given ride date."""
         for snap in self.snapshots:
             if snap.covers(day):
-                return snap.patterns, True
-        return self.current.patterns, False
+                loaded = self._load_snapshot_patterns(snap)
+                if loaded is not None:
+                    return loaded, True
+        fallback = self._load_snapshot_patterns(self.current)
+        return (fallback if fallback is not None else build_lrt_patterns()), False
 
     def coverage_label(self) -> str:
         starts = [s.start_date for s in self.snapshots if s.start_date]
@@ -328,45 +400,76 @@ def load_timetable_archive(
     today: dt.date | None = None,
     feed_url: str = FEED_URL,
 ) -> TimetableArchive:
-    """Loads the current timetable plus all archived past snapshots from cache_dir/history/."""
+    """Indexes the current timetable plus archived past snapshots from cache_dir/history/.
+
+    Archived JSON files are indexed from their filenames and only read and parsed into
+    RoutePattern objects when a ride date actually falls inside that timetable.
+    """
     with _cache_lock(cache_dir):
         current_data = _load_pattern_data(
             cache_dir, refresh=refresh, today=today, feed_url=feed_url
         )
-        raw_snapshots: list[dict] = [current_data]
-        seen_keys = {
-            (
-                current_data.get("feed_version", ""),
-                current_data.get("feed_start_date", ""),
-                current_data.get("feed_end_date", ""),
-            )
+        current_ver = str(current_data.get("feed_version") or "")
+        current_start = _parse_feed_date(current_data.get("feed_start_date"))
+        current_end = _parse_feed_date(current_data.get("feed_end_date"))
+        archived_current = _snapshot_path(cache_dir, current_data)
+        current_source = (
+            archived_current
+            if archived_current is not None and archived_current.exists()
+            else cache_dir / "bus_patterns.json"
+        )
+        current_snap = TimetableSnapshot(
+            feed_version=current_ver,
+            start_date=current_start,
+            end_date=current_end,
+            source_path=current_source,
+        )
+
+        snapshots: list[TimetableSnapshot] = [current_snap]
+        seen_keys: set[tuple[dt.date | None, dt.date | None, str]] = {
+            (current_start, current_end, _safe_version(current_ver))
         }
         history_dir = cache_dir / "history"
         if history_dir.is_dir():
             for path in sorted(history_dir.glob("*.json")):
+                meta = _parse_snapshot_filename(path)
+                if meta is not None:
+                    start_date, end_date, safe_ver = meta
+                    key = (start_date, end_date, safe_ver)
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        snapshots.append(
+                            TimetableSnapshot(
+                                feed_version=safe_ver,
+                                start_date=start_date,
+                                end_date=end_date,
+                                source_path=path,
+                            )
+                        )
+                    continue
+                # Fallback for manually named snapshots that do not match the archive naming pattern
                 try:
                     snap_data = json.loads(path.read_text(encoding="utf-8"))
                 except (OSError, ValueError):
                     continue
-                key = (
-                    snap_data.get("feed_version", ""),
-                    snap_data.get("feed_start_date", ""),
-                    snap_data.get("feed_end_date", ""),
-                )
-                if key not in seen_keys and isinstance(snap_data.get("trips"), list):
+                if not isinstance(snap_data, dict) or not isinstance(snap_data.get("trips"), list):
+                    continue
+                ver = str(snap_data.get("feed_version") or "")
+                start_date = _parse_feed_date(snap_data.get("feed_start_date"))
+                end_date = _parse_feed_date(snap_data.get("feed_end_date"))
+                key = (start_date, end_date, _safe_version(ver))
+                if key not in seen_keys:
                     seen_keys.add(key)
-                    raw_snapshots.append(snap_data)
+                    snapshots.append(
+                        TimetableSnapshot(
+                            feed_version=ver,
+                            start_date=start_date,
+                            end_date=end_date,
+                            source_path=path,
+                        )
+                    )
 
-    snapshots = [
-        TimetableSnapshot(
-            feed_version=str(d.get("feed_version") or ""),
-            start_date=_parse_feed_date(d.get("feed_start_date")),
-            end_date=_parse_feed_date(d.get("feed_end_date")),
-            patterns=_patterns_from_data(d),
-        )
-        for d in raw_snapshots
-    ]
-    return TimetableArchive(current=snapshots[0], snapshots=snapshots)
+    return TimetableArchive(current=current_snap, snapshots=snapshots)
 
 
 def _load_pattern_data(

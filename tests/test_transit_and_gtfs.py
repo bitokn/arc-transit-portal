@@ -170,3 +170,114 @@ def test_gtfs_archive_preserves_old_timetables_and_matches_by_date(tmp_path: Pat
     assert find_matching_routes(
         "124 Street & 109A Avenue", "107 Street & Jasper Avenue", old_patterns, is_lrt=False
     ) == [("55", "Downtown")]
+
+
+def test_timetable_archive_loads_only_needed_snapshots(tmp_path: Path):
+    import json
+
+    import app.gtfs as gtfs_mod
+
+    cache_dir = tmp_path / "gtfs_cache"
+    write_fake_gtfs_zip(
+        cache_dir / "GTFS.zip",
+        feed_version="2030.spring",
+        feed_start_date="20300401",
+        feed_end_date="20300630",
+    )
+    # Build current bus_patterns.json and its history snapshot first.
+    load_timetable_archive(cache_dir, refresh=False, today=dt.date(2030, 5, 1))
+
+    history_dir = cache_dir / "history"
+    stop_a = "124 Street & 109A Avenue"
+    stop_b = "107 Street & Jasper Avenue"
+    snap_2028 = history_dir / "20280101_20280331_2028.winter.json"
+    snap_2029 = history_dir / "20290101_20290331_2029.winter.json"
+    snap_2028.write_text(
+        json.dumps(
+            {
+                "feed_version": "2028.winter",
+                "feed_start_date": "20280101",
+                "feed_end_date": "20280331",
+                "trips": [{"route": "8", "dir": "Downtown", "stops": [stop_a, stop_b]}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    snap_2029.write_text(
+        json.dumps(
+            {
+                "feed_version": "2029.winter",
+                "feed_start_date": "20290101",
+                "feed_end_date": "20290331",
+                "trips": [{"route": "9", "dir": "Westmount", "stops": [stop_a, stop_b]}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    built_versions: list[str] = []
+    real_patterns_from_data = gtfs_mod._patterns_from_data
+
+    def spy_patterns_from_data(data: dict) -> list[RoutePattern]:
+        built_versions.append(str(data.get("feed_version") or ""))
+        return real_patterns_from_data(data)
+
+    read_history_files: list[str] = []
+    real_read_text = Path.read_text
+
+    def spy_read_text(self: Path, *args, **kwargs) -> str:
+        if self.parent == history_dir:
+            read_history_files.append(self.name)
+        return real_read_text(self, *args, **kwargs)
+
+    with (
+        patch.object(gtfs_mod, "_patterns_from_data", side_effect=spy_patterns_from_data),
+        patch.object(Path, "read_text", spy_read_text),
+    ):
+        archive = load_timetable_archive(cache_dir, refresh=False, today=dt.date(2030, 5, 1))
+        assert archive.coverage_label() == "2028-01-01 to 2030-06-30"
+        # Opening the archive must not read or build patterns for unused historical snapshots.
+        assert read_history_files == []
+        assert built_versions == []
+
+        # Matching a May 2030 ride loads only the 2030.spring timetable.
+        may_patterns, may_covered = archive.patterns_for_date(dt.date(2030, 5, 15))
+        assert may_covered is True
+        assert find_matching_routes(stop_a, stop_b, may_patterns, is_lrt=False) == [
+            ("5", "Coliseum")
+        ]
+        assert built_versions == ["2030.spring"]
+        assert snap_2028.name not in read_history_files
+        assert snap_2029.name not in read_history_files
+
+        # Matching a February 2029 ride loads only the 2029 snapshot (still never 2028).
+        feb29_patterns, feb29_covered = archive.patterns_for_date(dt.date(2029, 2, 10))
+        assert feb29_covered is True
+        assert find_matching_routes(stop_a, stop_b, feb29_patterns, is_lrt=False) == [
+            ("9", "Westmount")
+        ]
+        assert built_versions == ["2030.spring", "2029.winter"]
+        assert snap_2029.name in read_history_files
+        assert snap_2028.name not in read_history_files
+
+        # A second query in the same 2029 window reuses the cached snapshot without re-reading it.
+        archive.patterns_for_date(dt.date(2029, 2, 11))
+        assert built_versions == ["2030.spring", "2029.winter"]
+        assert read_history_files.count(snap_2029.name) == 1
+
+        # Loading a 3rd timetable evicts the oldest cached one so memory stays bounded.
+        feb28_patterns, feb28_covered = archive.patterns_for_date(dt.date(2028, 2, 10))
+        assert feb28_covered is True
+        assert find_matching_routes(stop_a, stop_b, feb28_patterns, is_lrt=False) == [
+            ("8", "Downtown")
+        ]
+        assert len(archive._loaded) == 2
+
+    # A corrupt archived snapshot is ignored at load time and falls back safely when queried.
+    (history_dir / "20270101_20270331_2027.winter.json").write_text("{not-json", encoding="utf-8")
+    archive_corrupt = load_timetable_archive(cache_dir, refresh=False, today=dt.date(2030, 5, 1))
+    fallback_patterns, covered = archive_corrupt.patterns_for_date(dt.date(2027, 2, 10))
+    assert covered is False
+    assert find_matching_routes(stop_a, stop_b, fallback_patterns, is_lrt=False) == [
+        ("5", "Coliseum")
+    ]
