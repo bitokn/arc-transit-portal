@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import test from "node:test";
 
+import { buildMonthCalendarPayloadFromRides } from "../js/calendar.js";
 import {
   applyExitSuggestion,
   createLedger,
@@ -76,3 +77,10 @@ test("stop names", () => {
     assert.deepEqual([normalizeStopName(name), extractBay(name)], [normalized, bay]);
   }
 });
+
+for (const { name, year, month, rides, expected } of SUITE.calendar_cases) {
+  test(`calendar: ${name}`, () => {
+    assert.deepEqual(buildMonthCalendarPayloadFromRides(rides, year, month), expected);
+  });
+}
+

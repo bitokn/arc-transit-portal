@@ -1,4 +1,4 @@
-"""Unified SQLite (WAL) storage layer for rides, sync runs, users, and stable route colors."""
+"""Unified SQLite (WAL) storage layer for rides, sync runs, users, and key-value state."""
 
 from __future__ import annotations
 
@@ -96,12 +96,6 @@ _V1_STATEMENTS: tuple[str, ...] = (
     """,
     "CREATE INDEX IF NOT EXISTS idx_sync_runs_user_started ON sync_runs(user_id, started_at DESC)",
     """
-    CREATE TABLE IF NOT EXISTS route_colors (
-        route TEXT PRIMARY KEY,
-        hex_color TEXT NOT NULL
-    )
-    """,
-    """
     CREATE TABLE IF NOT EXISTS kv_state (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
@@ -116,8 +110,14 @@ def _migrate_v1(conn: sqlite3.Connection) -> None:
         conn.execute(statement)
 
 
+def _migrate_v2(conn: sqlite3.Connection) -> None:
+    """Removes the unused route_colors table from pre-existing databases."""
+    conn.execute("DROP TABLE IF EXISTS route_colors")
+
+
 MIGRATIONS: tuple[tuple[int, Callable[[sqlite3.Connection], None]], ...] = (
     (1, _migrate_v1),
+    (2, _migrate_v2),
 )
 CURRENT_SCHEMA_VERSION: int = MIGRATIONS[-1][0]
 
@@ -295,21 +295,6 @@ class Database:
     def delete_kv(self, key: str) -> None:
         with self.connection() as conn:
             conn.execute("DELETE FROM kv_state WHERE key = ?", (key,))
-
-    # --- Route colors ---
-
-    def get_all_route_colors(self) -> dict[str, str]:
-        with self.connection() as conn:
-            rows = conn.execute("SELECT route, hex_color FROM route_colors").fetchall()
-            return {r["route"]: r["hex_color"] for r in rows}
-
-    def save_route_color(self, route: str, hex_color: str) -> None:
-        with self.connection() as conn:
-            conn.execute(
-                "INSERT INTO route_colors (route, hex_color) VALUES (?, ?) "
-                "ON CONFLICT(route) DO NOTHING",
-                (route, hex_color),
-            )
 
     # --- Rides ---
 

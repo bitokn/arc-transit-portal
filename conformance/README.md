@@ -20,4 +20,6 @@ engines.**
 - `rides` is the whole ledger afterwards, deleted rides included, ordered by boarding time. Only
   the fields listed for a ride are compared. `candidates` is its route choices, in order.
 
-`patterns` is the timetable all cases use. LRT lines come from each engine.
+`patterns` is the timetable all cases use. LRT lines come from each engine. `calendar_cases` pins
+per-month route colors, direction shading, ride ordering, and Monday-first week layouts across
+`app/calendar_render.py` and `demo/js/calendar.js`.

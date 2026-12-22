@@ -21,7 +21,7 @@ from app.sync_service import run_arc_fetch_sync
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m app.cli",
-        description="CLI helpers for bus-tracking-app-silver-guacamole",
+        description="CLI helpers for arc-transit-portal",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 

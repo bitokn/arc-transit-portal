@@ -103,10 +103,6 @@ class RidePatchRequest(BaseModel):
     ) = None
 
 
-class DeleteRideRequest(BaseModel):
-    note: str = ""
-
-
 def _message_page(
     title: str, text: str, *links: tuple[str, str], status_code: int
 ) -> HTMLResponse:

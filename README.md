@@ -1,4 +1,4 @@
-# Arc Transit Portal (`bus-tracking-app-silver-guacamole`)
+# Arc Transit Portal
 
 A clean-slate rewrite of `bus-tracking-manual` built as a single-user web portal for a lightweight Linux VM (Debian 12, Python 3.11+), plus a zero-backend client-side public demo (`demo/`) for GitHub Pages.
 

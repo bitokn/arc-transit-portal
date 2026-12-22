@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
+from app.calendar_render import build_month_calendar_payload_from_rides
 from app.transit import extract_bay, normalize_stop_name
 from tests.helpers import ARC_HEADER, signed_in_client
 
@@ -79,3 +80,10 @@ def test_case(case: dict[str, Any], tmp_path: Path):
 @pytest.mark.parametrize(("name", "normalized", "bay"), SUITE["stop_names"])
 def test_stop_names(name: str, normalized: str, bay: str):
     assert (normalize_stop_name(name), extract_bay(name)) == (normalized, bay)
+
+
+@pytest.mark.parametrize("case", SUITE["calendar_cases"], ids=lambda case: case["name"])
+def test_calendar_case(case: dict[str, Any]):
+    payload = build_month_calendar_payload_from_rides(case["rides"], case["year"], case["month"])
+    assert payload == case["expected"]
+

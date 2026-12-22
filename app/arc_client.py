@@ -48,7 +48,6 @@ class RawTap:
     is_lrt: bool
     tap_type: str  # "entry" | "exit" | "missing"
     description: str
-    agency: str = ""
 
 
 def extract_form_fields(html: str, required_field: str) -> dict[str, str]:
@@ -209,7 +208,7 @@ def fetch_arc_exports(
     own_session = session is None
     sess = session or requests.Session()
     try:
-        sess.headers["User-Agent"] = "Mozilla/5.0 (bus-tracking-app-silver-guacamole)"
+        sess.headers["User-Agent"] = "Mozilla/5.0 (arc-transit-portal)"
         overview_html = login_myarc(sess, email, password, login_url=login_url)
         card_hrefs = find_card_history_links(overview_html)
         exports: list[tuple[str, bytes]] = []
@@ -242,7 +241,7 @@ def fetch_arc_export(
     own_session = session is None
     sess = session or requests.Session()
     try:
-        sess.headers["User-Agent"] = "Mozilla/5.0 (bus-tracking-app-silver-guacamole)"
+        sess.headers["User-Agent"] = "Mozilla/5.0 (arc-transit-portal)"
         overview_html = login_myarc(sess, email, password, login_url=login_url)
         export_html = open_export_page(sess, overview_html, base_url=base_url)
         return download_export_csv(sess, export_html, start, end, export_url=export_url)
@@ -295,7 +294,6 @@ def parse_arc_csv_bytes(content: bytes) -> list[RawTap]:
             ) from exc
 
         location = (row.get("Location") or "").strip()
-        agency = (row.get("Agency") or "").strip()
         taps.append(
             RawTap(
                 timestamp=timestamp,
@@ -304,7 +302,6 @@ def parse_arc_csv_bytes(content: bytes) -> list[RawTap]:
                 is_lrt=service_type == "ETS LRT",
                 tap_type=tap_type,
                 description=description,
-                agency=agency,
             )
         )
     if len(taps) >= 2 and taps[0].timestamp < taps[-1].timestamp:

@@ -26,11 +26,20 @@ def test_existing_unversioned_database_upgrades_without_losing_data(tmp_path: Pa
     user = db1.upsert_user("owner@example.com")
     db1.set_kv("example_key", "preserved")
     with db1.connection() as conn:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS route_colors (route TEXT PRIMARY KEY, hex_color TEXT NOT NULL)"
+        )
+        conn.execute("INSERT INTO route_colors (route, hex_color) VALUES ('5', '#FFE119')")
         conn.execute("PRAGMA user_version = 0")
 
     db2 = Database(db_path)
     with db2.connection() as conn:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == CURRENT_SCHEMA_VERSION
+        tables = {
+            row[0]
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        assert "route_colors" not in tables
     assert db2.get_user_by_email("owner@example.com")["id"] == user["id"]
     assert db2.get_kv("example_key") == "preserved"
 

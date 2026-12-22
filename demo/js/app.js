@@ -563,8 +563,9 @@ function openRideModal(rideId) {
   $("edit-direction").value = ride.direction || "";
   $("edit-entry-stop").value = ride.entry_stop || "";
   $("edit-exit-stop").value = ride.exit_stop || "";
-  $("edit-start-time").value = ride.start_time || "";
-  $("edit-end-time").value = ride.end_time || "";
+  const toDatetimeLocal = (iso) => String(iso || "").trim().replace(" ", "T").slice(0, 19);
+  $("edit-start-time").value = toDatetimeLocal(ride.start_time);
+  $("edit-end-time").value = toDatetimeLocal(ride.end_time);
   $("edit-note").value = ride.note || "";
 
   $("ride-modal").showModal();

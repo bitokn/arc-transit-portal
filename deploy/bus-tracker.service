@@ -1,5 +1,5 @@
 [Unit]
-Description=Arc Transit Portal (bus-tracking-app-silver-guacamole)
+Description=Arc Transit Portal
 After=network-online.target
 Wants=network-online.target
 

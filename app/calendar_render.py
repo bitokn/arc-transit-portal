@@ -121,19 +121,6 @@ def get_route_color_map(routes: list[tuple[str, str]]) -> dict[str, dict[str, st
     return color_map
 
 
-def build_direction_color_map(
-    db: Database, rides: list[dict[str, Any]]
-) -> dict[str, dict[str, str]]:
-    """Builds the per-month route -> direction -> hex color map for the given rides."""
-    _ = db  # Kept in signature for compatibility; per-month colors are computed directly from month rides
-    route_pairs: list[tuple[str, str]] = []
-    for r in rides:
-        route = (r.get("route") or "Unknown Route").strip()
-        direction = (r.get("direction") or "Unknown Dir").strip()
-        route_pairs.append((route, direction))
-    return get_route_color_map(route_pairs)
-
-
 def build_month_calendar_payload_from_rides(
     rides: list[dict[str, Any]], year: int, month: int
 ) -> dict[str, Any]:
