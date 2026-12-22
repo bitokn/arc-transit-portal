@@ -1,30 +1,10 @@
 /**
- * Core transit domain logic ported from app/transit.py (plus pattern-based single-tapper helpers).
+ * Core transit domain logic ported from app/transit.py.
  * Pure ES module — runs identically in modern browsers and Node.js tests.
  */
 
 export const BAD_STOP_NAMES = new Set(["", "unknown", "rsfs default location"]);
 const BAY_RE = /\s+Bay\s+(\w+)$/i;
-
-// Co-located Edmonton Transit Centres <-> LRT Stations
-export const TC_TO_LRT_STATION = {
-  "southgate transit centre": "southgate station",
-  "century park transit centre": "century park station",
-  "university transit centre": "university station",
-  "south campus fort edmonton transit centre": "south campus ft edmonton station",
-  "davies transit centre": "davies station",
-  "mill woods transit centre": "mill woods stop",
-  "clareview transit centre": "clareview station",
-  "stadium transit centre": "stadium station",
-  "belvedere transit centre": "belvedere station",
-  "kingsway/royal alex transit centre": "kingsway rah station",
-  "kingsway rah transit centre": "kingsway rah station",
-  "churchill": "churchill station",
-};
-
-export const LRT_STATION_TO_TC = Object.fromEntries(
-  Object.entries(TC_TO_LRT_STATION).map(([tc, stn]) => [stn, tc])
-);
 
 /** Normalizes whitespace and strips a trailing "Bay X". */
 export function stopWithoutBay(name) {
@@ -301,121 +281,4 @@ export function findMatchingRoutes(entryStop, exitStop, patterns, { isLrt = null
     }
   }
   return matches;
-}
-
-/**
- * Lightweight client-side transfer / next-boarding missing-tap inference using RoutePatterns
- * and hub aliases (no 180 MB stop_times.txt required in the browser).
- */
-export function inferMissingTapFromPatterns(
-  entryTap,
-  missingTap,
-  nextEntryTap,
-  patterns,
-  priorCounts = new Map()
-) {
-  if (!entryTap?.location || isSuspiciousStop(entryTap.location)) {
-    return null;
-  }
-
-  const lrtPatterns = patterns.filter((p) => p.isLrt);
-  const busPatterns = patterns.filter((p) => !p.isLrt);
-  const normEntry = normalizeStopName(entryTap.location);
-
-  // 1. LRT transfer inference
-  if (entryTap.isLrt) {
-    const xferTap =
-      missingTap && missingTap.location && !isSuspiciousStop(missingTap.location)
-        ? missingTap
-        : null;
-    if (!xferTap) return null;
-
-    const normXfer = normalizeStopName(xferTap.location);
-    const lrtTarget = TC_TO_LRT_STATION[normXfer] || xferTap.location;
-    const matches = [];
-    const seen = new Set();
-    for (const pat of lrtPatterns) {
-      const key = `${pat.route}\0${pat.direction}`;
-      if (seen.has(key)) continue;
-      if (pat.matches(entryTap.location, lrtTarget)) {
-        seen.add(key);
-        matches.push([pat, pat.canonicalStopName(lrtTarget)]);
-      }
-    }
-    if (!matches.length) return null;
-    const [firstPat, canonicalExit] = matches[0];
-    return {
-      route: firstPat.route,
-      direction: firstPat.direction,
-      exitStop: canonicalExit,
-      endTimeIso: xferTap.iso,
-      endEpochSec: xferTap.epochSec,
-      confidence: matches.length === 1 ? "high" : "medium",
-      method: "lrt_transfer",
-      candidateRoutes: matches.length > 1 ? matches.map(([p]) => [p.route, p.direction]) : [],
-    };
-  }
-
-  // 2. Bus transfer or next-boarding destination hint against bus stop sequences
-  const tryBusTarget = (targetLoc, endIso, endEpochSec, method) => {
-    if (!targetLoc || isSuspiciousStop(targetLoc)) return null;
-    const normTarget = normalizeStopName(targetLoc);
-    if (normTarget === normEntry) return null;
-    const altTarget = LRT_STATION_TO_TC[normTarget] || null;
-    const targetsToCheck = altTarget ? [targetLoc, altTarget] : [targetLoc];
-
-    for (const candidateTarget of targetsToCheck) {
-      const matches = [];
-      const seen = new Set();
-      for (const pat of busPatterns) {
-        const key = `${pat.route}\0${pat.direction}`;
-        if (seen.has(key)) continue;
-        if (pat.matches(entryTap.location, candidateTarget)) {
-          seen.add(key);
-          const prior = priorCounts.get(`${normEntry}|${pat.route}|${pat.direction}`) || 0;
-          matches.push({
-            route: pat.route,
-            direction: pat.direction,
-            exitStop: pat.canonicalStopName(candidateTarget),
-            prior,
-          });
-        }
-      }
-      if (matches.length > 0) {
-        matches.sort((a, b) => b.prior - a.prior);
-        const top = matches[0];
-        const hasUniqueTopPrior = matches.length === 1 || matches[0].prior > matches[1].prior;
-        return {
-          route: top.route,
-          direction: top.direction,
-          exitStop: top.exitStop,
-          endTimeIso: endIso,
-          endEpochSec: endEpochSec,
-          confidence: matches.length === 1 ? "high" : "medium",
-          method,
-          candidateRoutes: hasUniqueTopPrior ? [] : matches.map((m) => [m.route, m.direction]),
-        };
-      }
-    }
-    return null;
-  };
-
-  if (missingTap && missingTap.location && !isSuspiciousStop(missingTap.location)) {
-    const dtMin = (missingTap.epochSec - entryTap.epochSec) / 60;
-    const isDoubleTap = dtMin <= 2 && normalizeStopName(missingTap.location) === normEntry;
-    if (dtMin >= 0 && !isDoubleTap) {
-      const hit = tryBusTarget(missingTap.location, missingTap.iso, missingTap.epochSec, "transfer");
-      if (hit) return hit;
-    }
-  }
-
-  if (nextEntryTap && nextEntryTap.location && !isSuspiciousStop(nextEntryTap.location)) {
-    const dtHours = (nextEntryTap.epochSec - entryTap.epochSec) / 3600;
-    if (dtHours >= 0.2 && dtHours <= 16.0) {
-      const hit = tryBusTarget(nextEntryTap.location, null, null, "next_trip");
-      if (hit) return hit;
-    }
-  }
-
-  return null;
 }

@@ -48,7 +48,11 @@ def main(argv: list[str] | None = None) -> int:
     p_sync.add_argument("--from", dest="date_from", type=dt.date.fromisoformat, default=None)
     p_sync.add_argument("--to", dest="date_to", type=dt.date.fromisoformat, default=None)
     p_sync.add_argument("--refresh-gtfs", action="store_true")
-    p_sync.add_argument("--auto-pick", action="store_true")
+    p_sync.add_argument(
+        "--auto-pick",
+        action="store_true",
+        help="pick a route when past rides clearly favour one, and mark it as guessed",
+    )
 
     args = parser.parse_args(argv)
     settings = load_settings()

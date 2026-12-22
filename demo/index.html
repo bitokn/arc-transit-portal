@@ -38,6 +38,7 @@
     <symbol id="i-close" viewBox="0 0 20 20"><path d="m5 5 10 10M15 5 5 15" /></symbol>
     <symbol id="i-alert" viewBox="0 0 20 20"><path d="M10 3.2 17.6 16.5H2.4zM10 8.3V12M10 14.2v.1" /></symbol>
     <symbol id="i-ask" viewBox="0 0 20 20"><circle cx="10" cy="10" r="7.5" /><path d="M7.9 8a2.1 2.1 0 1 1 3 1.9c-.6.3-.9.7-.9 1.4M10 13.7v.1" /></symbol>
+    <symbol id="i-check" viewBox="0 0 20 20"><circle cx="10" cy="10" r="7.5" /><path d="m6.8 10.3 2.2 2.2 4.3-4.7" /></symbol>
     <symbol id="i-lock" viewBox="0 0 20 20"><rect x="4" y="9" width="12" height="8" rx="2" /><path d="M6.8 9V6.3a3.2 3.2 0 0 1 6.4 0V9" /></symbol>
     <symbol id="i-plus" viewBox="0 0 20 20"><path d="M10 4v12M4 10h12" /></symbol>
     <symbol id="i-more" viewBox="0 0 20 20"><path stroke-width="3" d="M4.5 10h.01M10 10h.01M15.5 10h.01" /></symbol>
@@ -47,7 +48,6 @@
     <symbol id="i-sync" viewBox="0 0 20 20"><path d="M16.3 9.2A6.4 6.4 0 0 0 4.9 6.1M3.7 10.8a6.4 6.4 0 0 0 11.4 3.1M4.6 2.9v3.4H8M15.4 17.1v-3.4H12" /></symbol>
     <symbol id="i-list" viewBox="0 0 20 20"><path d="M4 5.5h12M4 10h12M4 14.5h7" /></symbol>
     <symbol id="i-bin" viewBox="0 0 20 20"><path d="M3.5 5.5h13M8 5.5V3.7h4v1.8M5.3 5.5l.7 11h8l.7-11M8.3 8.7v5M11.7 8.7v5" /></symbol>
-    <symbol id="i-options" viewBox="0 0 20 20"><path d="M3 6h7M14 6h3M3 14h3M10 14h7" /><circle cx="12" cy="6" r="2" /><circle cx="8" cy="14" r="2" /></symbol>
   </svg>
 
   <a class="skip-link" href="#main">Skip to the rides</a>
@@ -83,9 +83,6 @@
     <button id="toggle-log-btn" type="button" class="menu-item hidden">
       <svg class="icon" aria-hidden="true"><use href="#i-list" /></svg>Last file, line by line
     </button>
-    <button id="toggle-import-opts-btn" type="button" class="menu-item">
-      <svg class="icon" aria-hidden="true"><use href="#i-options" /></svg>Import options
-    </button>
     <button id="leave-sample-btn" type="button" class="menu-item sample-only">
       <svg class="icon" aria-hidden="true"><use href="#i-close" /></svg>Close the sample
     </button>
@@ -106,17 +103,11 @@
       <div class="note-body">
         <p id="import-note-text"></p>
         <button id="import-note-how-btn" type="button" class="link">Where to get your Arc file</button>
+        <button id="import-anyway-btn" type="button" class="btn">Import anyway</button>
       </div>
       <button id="import-note-close" type="button" class="btn btn-quiet btn-icon note-close" aria-label="Close">
         <svg class="icon" aria-hidden="true"><use href="#i-close" /></svg>
       </button>
-    </div>
-    <div id="import-options" class="note hidden">
-      <div class="note-body">
-        <label class="check"><input id="opt-infer-missing" type="checkbox" /><span>I don't tap off</span></label>
-        <label class="check"><input id="opt-auto-pick" type="checkbox" /><span>Auto-pick top route</span></label>
-        <label class="check"><input id="opt-allow-shift" type="checkbox" /><span>Allow ±1h timestamp shift</span></label>
-      </div>
     </div>
 
     <!-- First visit -->
@@ -125,7 +116,8 @@
         <h1>See every bus and train you rode</h1>
         <p class="intro-lead">
           Your Arc card history lists stops and times, but never the route. This page works out which
-          Edmonton bus or train each ride was, and puts them all on a calendar.
+          Edmonton bus or train each ride was, and puts them all on a calendar. Didn't tap off? It
+          guesses where you got off.
         </p>
         <div class="intro-actions">
           <button id="hero-file-btn" type="button" class="btn btn-primary btn-lg">
@@ -177,9 +169,13 @@
 
       <!-- Everything unanswered in one line. The questions open only when asked for. -->
       <div id="queue-bar" class="note note-line hidden">
-        <svg class="icon" aria-hidden="true"><use href="#i-ask" /></svg>
-        <p id="queue-heading" class="note-body"></p>
+        <svg class="icon" aria-hidden="true"><use id="queue-icon" href="#i-ask" /></svg>
+        <div class="note-body">
+          <p id="queue-heading"></p>
+          <p id="fill-note" class="note-sub"><span id="fill-text" role="status"></span> <button id="undo-fill-btn" type="button" class="link">Undo</button></p>
+        </div>
         <div class="note-actions">
+          <button id="fill-btn" type="button" class="btn"></button>
           <button id="queue-toggle-btn" type="button" class="btn" aria-controls="queue-section"></button>
         </div>
       </div>
@@ -255,6 +251,7 @@
           </div>
           <div id="calendar-legend" class="route-list"></div>
           <p id="shade-hint" class="route-hint hidden">A lighter shade is the same route the other way.</p>
+          <p id="guess-hint" class="route-hint hidden">A cut corner is a guess you accepted.</p>
           <div class="save-row" role="group" aria-labelledby="save-heading">
             <h3 id="save-heading"></h3>
             <button type="button" class="btn" data-download="png">

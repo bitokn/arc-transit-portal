@@ -68,9 +68,22 @@ class Server:
         return "ok" if resp.status_code == 200 else "error"
 
 
+def _likely(ride: dict[str, Any]) -> str | None:
+    """The strong guess for a waiting ride."""
+    if ride["status"] == "incomplete":
+        guess = ride["suggested_exit"]
+        to_stop = f" to {guess['exit_stop']}" if guess else ""
+    else:
+        guess = next(iter(ride["candidate_routes"]), None)
+        to_stop = ""
+    if not guess or not guess["strong"]:
+        return None
+    return f"{guess['route']} ({guess['direction']}){to_stop}"
+
+
 def _seen(ride: dict[str, Any], expected: dict[str, Any]) -> dict[str, Any]:
     names = [f"{c['route']} ({c['direction']})" for c in ride["candidate_routes"]]
-    return {key: ({"candidates": names} | ride)[key] for key in expected}
+    return {key: ({"candidates": names, "likely": _likely(ride)} | ride)[key] for key in expected}
 
 
 @pytest.mark.parametrize("case", SUITE["cases"], ids=lambda case: case["name"])

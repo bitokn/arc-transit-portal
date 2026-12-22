@@ -95,11 +95,14 @@ const rideTimes = (r) =>
 const rideWhen = (r) =>
   [shortDay(r.start_time), rideTimes(r), lengthText(r.duration_seconds)].filter(Boolean).join(" · ");
 
-/** "at least" as long as some ride has no length. A length that is in question does not count. */
+/** "at least" as long as some ride has no length, "about" if the end of one is a guess. A length
+ *  that is in question does not count. */
 function totalText(rides) {
   const timed = rides.filter((r) => r.duration_seconds > 0 && r.review_reason !== "unusual_duration");
   const total = lengthText(timed.reduce((sum, r) => sum + r.duration_seconds, 0));
-  return total && timed.length < rides.length ? `at least ${total}` : total;
+  if (!total) return "";
+  if (timed.length < rides.length) return `at least ${total}`;
+  return timed.some((r) => r.is_guessed && !r.raw_exit_time) ? `about ${total}` : total;
 }
 
 /** The two stops, joined by the line that was ridden. */
@@ -462,8 +465,14 @@ function chipHtml(r, isNew) {
   const [route, more] = !hasRoute(r)
     ? ["?", ""]
     : [shortRoute(r.route), r.route.slice(shortRoute(r.route).length)];
-  const classes = ["chip", hasRoute(r) ? "" : "chip-unknown", isShown(r) ? "" : "is-dim", isNew ? "is-new" : ""];
-  const label = `${routeText(r)}, ${rideTimes(r)}, ${r.entry_stop} to ${r.exit_stop || "an unknown stop"}`;
+  const classes = [
+    "chip",
+    hasRoute(r) ? "" : "chip-unknown",
+    r.is_guessed ? "is-guessed" : "",
+    isShown(r) ? "" : "is-dim",
+    isNew ? "is-new" : "",
+  ];
+  const label = `${routeText(r)}, ${rideTimes(r)}, ${r.entry_stop} to ${r.exit_stop || "an unknown stop"}${r.is_guessed ? ", guessed" : ""}`;
   return `<button type="button" tabindex="-1" class="${classes.filter(Boolean).join(" ")}" style="${fill(r)}" data-action="open-ride" data-ride-id="${r.id}" data-key="${escapeHtml(routeKey(r))}" aria-label="${escapeHtml(label)}"><span>${escapeHtml(route)}<span class="chip-more">${escapeHtml(more)}</span></span><span class="chip-time">${escapeHtml(r.time_label)}</span></button>`;
 }
 
@@ -586,6 +595,7 @@ function renderRoutes() {
     .join("");
   redraw($("calendar-legend"), html);
   $("shade-hint").classList.toggle("hidden", !rows.some((item, i) => item.route === rows[i + 1]?.route));
+  $("guess-hint").classList.toggle("hidden", !monthRides().some((r) => r.is_guessed));
   $("routes-panel").classList.toggle("hidden", rows.length === 0);
 }
 
@@ -646,8 +656,10 @@ function renderList() {
 }
 
 function renderText() {
-  const line = (r) =>
-    `${rideTimes(r)}: ${routeText(r)}, ${r.entry_stop} to ${r.exit_stop || "an unknown stop"}${r.note ? ` (${r.note})` : ""}`;
+  const line = (r) => {
+    const about = [r.is_guessed && "guessed", r.note].filter(Boolean).join(", ");
+    return `${rideTimes(r)}: ${routeText(r)}, ${r.entry_stop} to ${r.exit_stop || "an unknown stop"}${about && ` (${about})`}`;
+  };
   const rides = monthRides().filter(isShown).sort((a, b) => a.start_time.localeCompare(b.start_time));
   $("plain-text-output").textContent =
     byDay(rides)

@@ -20,7 +20,14 @@ engines.**
     ride again, as if it were new; that is how the server undoes an answer.
   - `result`: `ok` if left out, or `warning` (import blocked) or `error` (refused, nothing saved).
 - `rides` is the whole ledger afterwards, deleted rides included, ordered by boarding time. Only
-  the fields listed for a ride are compared. `candidates` is its route choices, in order.
+  the fields listed for a ride are compared. `candidates` is its route choices, in order. `likely`
+  says whether the best guess is strong: only one route fits, or past rides clearly favour it.
+
+`auto_pick_first` accepts the likely routes of the import and marks them as guessed. The browser
+version has a button for that instead, so its test accepts them right after the import.
+
+Guessing a missing exit from the next boarding exists only in the browser version. It is described
+in `demo/js/guesses.js` and tested in `demo/tests/guesses.test.mjs`.
 
 `patterns` is the timetable all cases use. LRT lines come from each engine. `linked_stops` says
 which stops a ride from (or, with `before`, to) a stop can have at its other end. `calendar_cases` pins

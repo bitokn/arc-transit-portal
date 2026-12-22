@@ -156,6 +156,27 @@ def refresh_queue_analysis(db: Database, user_id: int) -> None:
                 db.save_ride(fresh)
 
 
+def pick_likely_routes(db: Database, user_id: int, ride_ids: set[int]) -> None:
+    """Settles those of the rides where past rides clearly favour a route. They stay marked as
+    guesses, so that a wrong one does not count as a past ride."""
+    for ride in db.list_rides(user_id):
+        choices = ride["candidate_routes"]
+        if ride["id"] not in ride_ids or ride["status"] != "needs_disambiguation":
+            continue
+        if choices and choices[0].get("strong"):
+            db.save_ride(
+                ride
+                | {
+                    "route": choices[0]["route"],
+                    "direction": choices[0]["direction"],
+                    "status": "confirmed",
+                    "is_guessed": True,
+                    "review_reason": None,
+                    "candidate_routes": [],
+                }
+            )
+
+
 def compute_default_fetch_range(
     db: Database,
     user_id: int,
@@ -348,15 +369,9 @@ def ingest_arc_csvs(
                 error_message=msg,
             )
 
-        # Build historical analyzer from existing confirmed rides
-        all_existing = db.list_rides(user_id, include_deleted=False)
-        analyzer = HistoricalAnalyzer(all_existing)
-
         added = 0
         upgraded = 0
         skipped = 0
-        disambiguate_count = 0
-        review_count = 0
         out_of_range_bus = 0
         log_lines: list[str] = [f"Source: {source_name}"]
         if len(csv_exports) > 1:
@@ -374,11 +389,7 @@ def ingest_arc_csvs(
             else:
                 assert patterns_override is not None
                 ride_patterns = patterns_override
-            incoming.append(
-                classify_paired_tap(
-                    p, ride_patterns, analyzer, auto_pick_first=auto_pick_first, source=trigger_type
-                )
-            )
+            incoming.append(classify_paired_tap(p, ride_patterns, source=trigger_type))
         if archive is not None and out_of_range_bus > 0:
             noun = "bus ride falls" if out_of_range_bus == 1 else "bus rides fall"
             log_lines.append(
@@ -387,6 +398,7 @@ def ingest_arc_csvs(
             )
         incoming_keys = {_raw_key(ride) for ride in incoming}
 
+        changed: list[tuple[str, int]] = []  # what happened to which ride, for the log
         with db.batch():
             for ride in incoming:
                 if db.get_ride_by_raw_key(user_id, _raw_key(ride)) or (
@@ -402,7 +414,7 @@ def ingest_arc_csvs(
                 if stored is None:
                     saved = db.insert_ride(user_id, ride)
                     added += 1
-                    log_lines.append(f"  [new]      {format_ride_line(saved)}")
+                    changed.append(("  [new]      ", saved["id"]))
                 elif not knows_more(ride, stored):
                     skipped += 1
                     continue
@@ -414,13 +426,18 @@ def ingest_arc_csvs(
                         skipped += 1
                         continue
                     upgraded += 1
-                    log_lines.append(f"  [upgraded] {format_ride_line(saved)}")
+                    changed.append(("  [upgraded] ", saved["id"]))
 
-                if saved["status"] == "needs_disambiguation":
-                    disambiguate_count += 1
-                elif saved["status"] in {"needs_review", "incomplete"}:
-                    review_count += 1
+            # Every certain ride is saved now, so the unclear ones can be judged by all of them.
             refresh_queue_analysis(db, user_id)
+            if auto_pick_first:
+                pick_likely_routes(db, user_id, {ride_id for _, ride_id in changed})
+            by_id = {ride["id"]: ride for ride in db.list_rides(user_id)}
+
+        rides = [by_id[ride_id] for _, ride_id in changed]
+        log_lines.extend(f"{label}{format_ride_line(by_id[ride_id])}" for label, ride_id in changed)
+        disambiguate_count = sum(r["status"] == "needs_disambiguation" for r in rides)
+        review_count = sum(r["status"] in {"needs_review", "incomplete"} for r in rides)
 
         headline = (
             f"Summary: {added} new, {upgraded} upgraded, {skipped} already recorded"
@@ -480,14 +497,13 @@ def ride_choices(ride: Ride, patterns: list[RoutePattern]) -> dict[str, list[Any
 
 
 def classify_paired_tap(
-    p: PairedTap,
-    patterns: list[RoutePattern],
-    analyzer: HistoricalAnalyzer,
-    *,
-    source: str,
-    auto_pick_first: bool = False,
+    p: PairedTap, patterns: list[RoutePattern], *, source: str
 ) -> dict[str, Any]:
-    """Matches one ride to the routes that serve it, or says why it needs a person's answer."""
+    """Matches one ride to the routes that serve it, or says why it needs a person's answer.
+
+    Past rides have no say yet: refresh_queue_analysis ranks the answers once every certain ride is
+    saved.
+    """
     entry_iso = p.entry.timestamp.isoformat(timespec="seconds")
     exit_stop = p.exit.location if p.exit else None
     exit_iso = p.exit.timestamp.isoformat(timespec="seconds") if p.exit else None
@@ -508,21 +524,7 @@ def classify_paired_tap(
         "is_manually_edited": False,
         "source": source,
     }
-    ride = matched(taps, lambda ride: routes_for(ride, patterns))
-    if ride["status"] == "incomplete":
-        ride["suggested_exit"] = analyzer.suggest_exit(p.entry.location, p.entry.timestamp)
-    elif p.exit and ride["status"] == "needs_disambiguation":
-        ranked = analyzer.rank_candidates(
-            p.entry.location,
-            p.exit.location,
-            p.entry.timestamp,
-            [(choice["route"], choice["direction"]) for choice in ride["candidate_routes"]],
-        )
-        ride["candidate_routes"] = ranked
-        if auto_pick_first:
-            ride |= {"route": ranked[0]["route"], "direction": ranked[0]["direction"]}
-            ride |= {"status": "confirmed", "review_reason": None, "candidate_routes": []}
-    return ride
+    return matched(taps, lambda ride: routes_for(ride, patterns))
 
 
 def run_arc_fetch_sync(

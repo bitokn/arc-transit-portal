@@ -458,6 +458,14 @@ a {
   color: var(--ink);
 }
 
+/* A guess that nobody has accepted yet: the route's colour as an outline only. */
+.badge.is-guess,
+.chip.is-guess {
+  background: color-mix(in srgb, var(--c) 16%, var(--raised));
+  box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--c) 80%, var(--ink));
+  color: var(--ink);
+}
+
 /* ---------- Top bar ---------- */
 
 .topbar {
@@ -623,6 +631,21 @@ a {
 
 .note-title {
   font-weight: 600;
+}
+
+.note-sub {
+  color: var(--ink-2);
+  font-weight: 400;
+  font-size: 15px;
+}
+
+/* The line stays as high as it is without the link. */
+.note-sub .link {
+  margin-block: -4px;
+}
+
+.note-body .btn {
+  margin-top: 10px;
 }
 
 .note-body ul {
@@ -1047,6 +1070,22 @@ a {
   font-size: 15px;
 }
 
+/* A guess that was accepted has its top right corner cut off. The shape leaves 4px around the bar
+   for the rings below. */
+.chip.is-guessed {
+  --cut: 8px;
+
+  clip-path: polygon(
+    -4px -4px,
+    calc(100% - var(--cut)) -4px,
+    calc(100% - var(--cut)) 0,
+    100% var(--cut),
+    calc(100% + 4px) var(--cut),
+    calc(100% + 4px) calc(100% + 4px),
+    -4px calc(100% + 4px)
+  );
+}
+
 .chip.is-dim {
   opacity: 0.16;
 }
@@ -1107,6 +1146,10 @@ a {
   .chip-time {
     display: none;
   }
+
+  .chip.is-guessed {
+    --cut: 6px;
+  }
 }
 
 /* "Capital" on the narrowest phones. */
@@ -1115,6 +1158,10 @@ a {
     padding: 0;
     font-size: 14px;
     letter-spacing: -0.02em;
+  }
+
+  .chip.is-guessed {
+    --cut: 5px;
   }
 }
 
@@ -1481,6 +1528,10 @@ a {
   .quiet-link,
   .toast button {
     min-height: 44px;
+  }
+
+  .note-sub .link {
+    margin-block: -12px;
   }
 
   .note-close {
@@ -2390,6 +2441,20 @@ details.part[open] > summary {
     padding-left: 0;
   }
 
+  /* With guesses to fill in, the two buttons take a row of their own. */
+  .note-line:has(#fill-btn:not(.hidden)) {
+    flex-wrap: wrap;
+    padding-block: 12px;
+  }
+
+  .note-line:has(#fill-btn:not(.hidden)) .note-actions {
+    flex: 1 0 100%;
+  }
+
+  .note-line .note-actions .btn {
+    flex: 1 0 auto;
+  }
+
   .intro h1 {
     font-size: clamp(36px, 11.5vw, 52px);
   }
@@ -2640,6 +2705,10 @@ details.part[open] > summary {
 
   .topbar-note {
     grid-row: 1 / span 2;
+  }
+
+  .note-line:has(#fill-btn:not(.hidden)) > .icon {
+    display: none;
   }
 }
 

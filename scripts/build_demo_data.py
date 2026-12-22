@@ -448,8 +448,7 @@ def verify_sample_dataset(csv_text: str, patterns: list[RoutePattern]) -> None:
     from app.sync_service import classify_paired_tap, pair_taps
 
     paired, _ = pair_taps(parse_arc_csv_bytes(csv_text.encode("utf-8")))
-    no_history = HistoricalAnalyzer([])
-    rides = [classify_paired_tap(p, patterns, no_history, source="sample") for p in paired]
+    rides = [classify_paired_tap(p, patterns, source="sample") for p in paired]
     confirmed = [r for r in rides if r["status"] == "confirmed"]
     disambig = [r for r in rides if r["status"] == "needs_disambiguation"]
     incomplete = [r for r in rides if r["status"] == "incomplete"]

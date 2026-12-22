@@ -383,7 +383,7 @@ test("O1: checkTimetableStatus warns once the bundled timetable has ended", () =
   assert.match(expired.warningText, /has ended/i);
 });
 
-test("D12: inferred missing tap-offs stay in the review queue until accepted with one click", () => {
+test("D12: guessed exits stay in the review queue until accepted with one click", () => {
   const patterns = [
     RoutePattern.create("5", "Coliseum", [
       "124 Street & 109A Avenue",
@@ -401,22 +401,19 @@ test("D12: inferred missing tap-offs stay in the review queue until accepted wit
   ].join("\n") + "\n";
 
   const ledger = createLedger();
-  const res = ingestCsvFiles(ledger, [{ name: "arc.csv", text: csvText }], patterns, {
-    inferMissingTaps: true,
-    autoPickFirst: true,
-  });
+  const res = ingestCsvFiles(ledger, [{ name: "arc.csv", text: csvText }], patterns);
   assert.equal(res.status, "ok");
-  assert.equal(res.inferredCount, 1);
 
   const busRide = ledger.rides.find((r) => r.entry_stop === "124 Street & 109A Avenue");
   assert.ok(busRide);
-  // Must stay in the review queue (not auto-confirmed), with the inferred exit one click away.
+  // Must stay in the review queue (not auto-confirmed), with the guessed exit one click away.
   assert.equal(busRide.status, "incomplete");
   assert.equal(busRide.route, null);
   assert.equal(busRide.suggested_exit?.route, "5");
   assert.equal(busRide.suggested_exit?.direction, "Coliseum");
   assert.equal(busRide.suggested_exit?.exit_stop, "Southgate Transit Centre");
-  assert.equal(busRide.suggested_exit?.source, "transfer_inference");
+  assert.equal(busRide.suggested_exit?.method, "next_boarding");
+  assert.equal(busRide.suggested_exit?.strong, true);
   assert.equal(listQueueRides(ledger).some((r) => r.id === busRide.id), true);
 
   // Accepting the 1-click suggestion confirms the ride as guessed.

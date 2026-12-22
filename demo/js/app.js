@@ -6,11 +6,14 @@
 import { buildMonthCalendarPayloadFromRides, renderCalendarPngBlob } from "./calendar.js";
 import {
   STORAGE_KEY,
+  acceptGuesses,
   applyExitSuggestion,
+  bestGuess,
   clearLedgerStorage,
   createLedger,
   exportBackup,
   ingestCsvFiles,
+  listGuessedRides,
   listMonths,
   listQueueRides,
   listRidesForMonth,
@@ -46,6 +49,7 @@ const state = {
   askAt: 0, // its place among the questions
   askedAt: 0, // when it came up, so that a double click does not answer the next one too
   askEach: new Set(), // shared questions that are asked ride by ride instead
+  filled: null, // the guesses accepted last, and how to take them back; see fillIn()
   routeFilter: null, // "Route||Direction"
   freshIds: new Set(), // rides that were just added to others, shown arriving once
   preview: null, // the sample month on the first visit
@@ -134,7 +138,14 @@ const directionText = (r) => (r.direction && r.direction !== NO_DIRECTION ? name
 
 function routeText(r) {
   if (!hasRoute(r)) return "Route not known yet";
-  return [r.route, directionText(r)].filter(Boolean).join(" ");
+  return [isSuggested(r) && "Probably", r.route, directionText(r)].filter(Boolean).join(" ");
+}
+
+/** What to call a ride beside its badge, which already shows the route. */
+function rideName(r) {
+  if (!hasRoute(r)) return routeText(r);
+  const name = directionText(r) || r.route;
+  return isSuggested(r) ? `Probably ${name}` : name;
 }
 
 /** White where it reads well on the route colour (4.5:1 or better), otherwise black. */
@@ -154,7 +165,25 @@ function fill(r) {
 
 function badge(r) {
   if (!hasRoute(r)) return `<span class="badge badge-unknown">?</span>`;
-  return `<span class="badge" style="${fill(r)}">${escapeHtml(shortRoute(r.route))}</span>`;
+  return `<span class="badge ${isSuggested(r) ? "is-guess" : ""}" style="${fill(r)}">${escapeHtml(shortRoute(r.route))}</span>`;
+}
+
+/* ---------- Guesses ---------- */
+
+/** A ride that waits for an answer, the way it would look with its best guess. */
+function withGuess(r) {
+  const guess = bestGuess(r);
+  if (!guess) return r;
+  return { ...r, route: guess.route, direction: guess.direction, exit_stop: r.exit_stop || guess.exit_stop };
+}
+
+/** Whether withGuess() filled this in. Drawn as an outline, and never told as a fact. */
+const isSuggested = (r) => hasRoute(r) && ["incomplete", "needs_disambiguation"].includes(r.status);
+
+/** The stop where a ride ended, as far as that is known. */
+function exitText(r, unknown) {
+  if (!r.exit_stop) return unknown;
+  return r.status === "incomplete" ? `probably ${stopText(r.exit_stop)}` : stopText(r.exit_stop);
 }
 
 /* ---------- Pieces used in several places ---------- */
@@ -165,26 +194,27 @@ const rideTimes = (r) =>
 const rideWhen = (r) =>
   [shortDay(r.start_time), rideTimes(r), lengthText(r.duration_seconds)].filter(Boolean).join(" · ");
 
-/** "at least" as long as some ride has no length. A length that is in question does not count. */
+/** "at least" as long as some ride has no length, "about" if the end of one is a guess. A length
+ *  that is in question does not count. */
 function totalText(rides) {
   const timed = rides.filter((r) => r.duration_seconds > 0 && r.review_reason !== "unusual_duration");
   const total = lengthText(timed.reduce((sum, r) => sum + r.duration_seconds, 0));
-  return total && timed.length < rides.length ? `at least ${total}` : total;
+  if (!total) return "";
+  if (timed.length < rides.length) return `at least ${total}`;
+  return timed.some((r) => r.is_guessed && !r.raw_exit_time) ? `about ${total}` : total;
 }
 
 /** The two stops, joined by the line that was ridden. */
 function legHtml(r) {
-  const end = r.exit_stop
-    ? `<li>${escapeHtml(stopText(r.exit_stop))}</li>`
-    : `<li class="leg-none">No exit tap</li>`;
-  return `<ol class="leg ${r.exit_stop ? "" : "leg-open"}"><li>${escapeHtml(stopText(r.entry_stop))}</li>${end}</ol>`;
+  const isKnown = r.exit_stop && r.status !== "incomplete";
+  const end = `<li class="${isKnown ? "" : "leg-none"}">${escapeHtml(capital(exitText(r, "No exit tap")))}</li>`;
+  return `<ol class="leg ${isKnown ? "" : "leg-open"}"><li>${escapeHtml(stopText(r.entry_stop))}</li>${end}</ol>`;
 }
 
 function rideCardHtml(r) {
   const about = [rideTimes(r), lengthText(r.duration_seconds), r.is_guessed ? "guessed" : ""];
-  const name = hasRoute(r) ? directionText(r) : routeText(r);
   return `
-    <div class="ride-top">${badge(r)}<span>${escapeHtml(name)}</span></div>
+    <div class="ride-top">${badge(r)}<span>${escapeHtml(rideName(r))}</span></div>
     <p class="ride-when">${about.filter(Boolean).join(" · ")}</p>
     ${legHtml(r)}
     ${r.note ? `<p class="ride-note">${escapeHtml(r.note)}</p>` : ""}`;
@@ -260,10 +290,12 @@ async function whileBusy(btn, working, work) {
 }
 
 /** Something about a file went wrong. Stays until it is closed or the next file. */
-function showImportNote(text, { needsOtherFile = false } = {}) {
+function showImportNote(text, { needsOtherFile = false, importAnyway = null } = {}) {
   $("import-note-text").textContent = text;
   $("import-note").classList.toggle("hidden", !text);
   $("import-note-how-btn").classList.toggle("hidden", !needsOtherFile);
+  $("import-anyway-btn").classList.toggle("hidden", !importAnyway);
+  $("import-anyway-btn").onclick = importAnyway;
   if (!text) return;
   hideToast();
   window.scrollTo({ top: 0 });
@@ -284,7 +316,8 @@ function askFirst(title, text, yes) {
 
 /* ---------- Saving ---------- */
 
-/** Saves and redraws. Claims success only if the browser really stored the change. */
+/** Saves, redraws and says so, unless the page itself says it (""). Claims success only if the
+ *  browser really stored the change. */
 function commit(successMessage, options) {
   const saved = saveLedgerToStorage(state.ledger);
   if (state.ledger.saveError === "conflict") {
@@ -294,8 +327,8 @@ function commit(successMessage, options) {
     return;
   }
   renderAll();
-  if (saved) showToast(successMessage, options);
-  else showToast("Not saved. See the warning at the top.", { isBad: true });
+  if (!saved) showToast("Not saved. See the warning at the top.", { isBad: true });
+  else if (successMessage) showToast(successMessage, options);
 }
 
 function renderSaveWarning() {
@@ -407,7 +440,7 @@ function describeImport(res) {
   return `${parts.join(", ")}.${added ? ` ${howToLook()}` : ""}`;
 }
 
-async function importFiles(fileList) {
+async function importFiles(fileList, { anyway = false } = {}) {
   const backup = [...fileList].find((f) => /\.json$/i.test(f.name));
   if (backup) {
     await openBackup(backup);
@@ -431,17 +464,17 @@ async function importFiles(fileList) {
       const target = replacesSample ? emptyReplacement() : state.ledger;
       const known = new Set(target.rides.map((r) => r.id));
       const res = ingestCsvFiles(target, texts, patterns, {
-        inferMissingTaps: $("opt-infer-missing").checked,
-        autoPickFirst: $("opt-auto-pick").checked,
-        allowTimeShift: $("opt-allow-shift").checked,
+        allowTimeShift: anyway,
         source: "csv_upload",
         isSample: false,
       });
 
       if (res.status === "warning") {
         showImportNote(
-          `Nothing was added. Every time in this file is an hour ${res.shiftMinutes > 0 ? "later" : "earlier"} than in the rides you already have. ` +
-            "myarc.ca sometimes does this, and adding the file would show each ride twice. Download it again and try once more."
+          `Nothing was added. Every time in this file is an hour ${res.shiftMinutes > 0 ? "later" : "earlier"} than in the rides you have. ` +
+            "myarc.ca sometimes gets this wrong, and each ride would then show twice. " +
+            "Download the file again, or import it anyway if its times are right.",
+          { importAnyway: () => importFiles(files, { anyway: true }) }
         );
         return;
       }
@@ -590,7 +623,7 @@ async function renderPreview() {
   };
   if (state.preview) return;
   draw([]);
-  draw((await readSample()).rides);
+  draw((await readSample()).rides.map(withGuess));
 }
 
 /* ---------- Whole page ---------- */
@@ -683,9 +716,9 @@ function byDay(rides) {
 
 function renderMonth() {
   const [year, month] = state.month.split("-").map(Number);
-  state.calendar = buildMonthCalendarPayloadFromRides(state.ledger.rides, year, month);
+  state.calendar = buildMonthCalendarPayloadFromRides(state.ledger.rides.map(withGuess), year, month);
   state.colors = new Map(state.calendar.legend.map((item) => [routeKey(item), item.color]));
-  state.rides = listRidesForMonth(state.ledger, state.month);
+  state.rides = listRidesForMonth(state.ledger, state.month).map(withGuess);
   renderMonthPicker();
   renderStats();
   renderCalendar();
@@ -724,13 +757,15 @@ function chipHtml(r, { isPreview = false, order = 0 } = {}) {
   const classes = [
     "chip",
     hasRoute(r) ? "" : "chip-unknown",
+    isSuggested(r) ? "is-guess" : "",
+    r.is_guessed ? "is-guessed" : "",
     isShown(r) ? "" : "is-dim",
     state.freshIds.has(r.id) ? "is-new" : "",
   ];
   const inside = `<span>${escapeHtml(route)}<span class="chip-more">${escapeHtml(more)}</span></span><span class="chip-time">${escapeHtml(r.time_label)}</span>`;
   const attributes = `class="${classes.filter(Boolean).join(" ")}" style="${fill(r)};--order:${order}" data-ride-id="${escapeHtml(r.id)}"`;
   if (isPreview) return `<span ${attributes}>${inside}</span>`;
-  const label = `${routeText(r)}, ${rideTimes(r)}, ${r.entry_stop} to ${r.exit_stop || "an unknown stop"}`;
+  const label = `${routeText(r)}, ${rideTimes(r)}, ${r.entry_stop} to ${exitText(r, "an unknown stop")}${r.is_guessed ? ", guessed" : ""}`;
   return `<button type="button" tabindex="-1" ${attributes} data-action="open-ride" data-key="${escapeHtml(routeKey(r))}" aria-label="${escapeHtml(label)}">${inside}</button>`;
 }
 
@@ -804,8 +839,9 @@ function dimOtherRoutes(key) {
 /* The ride card that appears beside a bar under the mouse. */
 
 function showTip(chip) {
-  const ride = findRide(Number(chip.dataset.rideId));
-  if (!ride) return;
+  const found = findRide(Number(chip.dataset.rideId));
+  if (!found) return;
+  const ride = withGuess(found);
   const tip = $("ride-tip");
   tip.style.cssText = fill(ride);
   tip.innerHTML = rideCardHtml(ride);
@@ -853,6 +889,7 @@ function renderRoutes() {
     .join("");
   redraw($("calendar-legend"), html);
   $("shade-hint").classList.toggle("hidden", !rows.some((item, i) => item.route === rows[i + 1]?.route));
+  $("guess-hint").classList.toggle("hidden", !state.rides.some((r) => r.is_guessed));
   $("routes-panel").classList.toggle("hidden", rows.length === 0);
 }
 
@@ -880,15 +917,14 @@ function tripHtml(r) {
   const button = isGone
     ? `<button type="button" class="btn" data-action="restore-ride" data-ride-id="${escapeHtml(r.id)}" aria-label="Restore ${what}">Restore</button>`
     : `<button type="button" class="cover" data-action="open-ride" data-ride-id="${escapeHtml(r.id)}" aria-label="Change ${what}"></button>`;
-  const exit = r.exit_stop ? stopText(r.exit_stop) : "not recorded";
   return `
     <li class="trip ${isGone ? "trip-gone" : ""}">
       <span class="trip-time">${clock(r.start_time)}${r.end_time ? `<span> – ${clock(r.end_time)}</span>` : ""}</span>
       ${badge(r)}
       <div class="trip-where">
-        <strong>${escapeHtml(hasRoute(r) ? directionText(r) || r.route : routeText(r))}</strong>
+        <strong>${escapeHtml(rideName(r))}</strong>
         ${flag ? `<span class="trip-flag ${STATUS_FLAGS[r.status] ? "trip-flag-ask" : ""}">${flag}</span>` : ""}
-        <p>${escapeHtml(stopText(r.entry_stop))} <span>→ ${escapeHtml(exit)}</span></p>
+        <p>${escapeHtml(stopText(r.entry_stop))} <span>→ ${escapeHtml(exitText(r, "not recorded"))}</span></p>
         ${r.note ? `<p>Note: ${escapeHtml(r.note)}</p>` : ""}
       </div>
       <span class="trip-long">${lengthText(r.duration_seconds)}</span>
@@ -898,7 +934,8 @@ function tripHtml(r) {
 
 function renderList() {
   const includeDeleted = $("show-deleted-toggle").checked;
-  const shown = listRidesForMonth(state.ledger, state.month, { includeDeleted }).filter(isShown).reverse();
+  const all = listRidesForMonth(state.ledger, state.month, { includeDeleted }).map(withGuess);
+  const shown = all.filter(isShown).reverse();
   $("table-count-label").textContent = `${plural(shown.length, "ride")}, newest first`;
   const html = byDay(shown)
     .map(([day, rides]) => {
@@ -914,8 +951,10 @@ function renderList() {
 }
 
 function renderText() {
-  const line = (r) =>
-    `${rideTimes(r)}: ${routeText(r)}, ${r.entry_stop} to ${r.exit_stop || "an unknown stop"}${r.note ? ` (${r.note})` : ""}`;
+  const line = (r) => {
+    const about = [r.is_guessed && "guessed", r.note].filter(Boolean).join(", ");
+    return `${rideTimes(r)}: ${routeText(r)}, ${r.entry_stop} to ${exitText(r, "an unknown stop")}${about && ` (${about})`}`;
+  };
   const rides = state.rides.filter(isShown).sort((a, b) => a.start_time.localeCompare(b.start_time));
   $("plain-text-output").textContent =
     byDay(rides)
@@ -927,7 +966,7 @@ function renderText() {
 
 function renderDay(date) {
   const day = state.calendar.days[Number(date.slice(8))] || [];
-  const rides = day.map((r) => findRide(r.id)).filter(Boolean);
+  const rides = day.map((r) => findRide(r.id)).filter(Boolean).map(withGuess);
   const dialog = $("day-modal");
   if (!rides.length || !date.startsWith(state.calendar.month_key)) {
     dialog.close();
@@ -998,10 +1037,24 @@ const QUESTIONS = {
   }),
 };
 
-const questionFor = (r) =>
-  Object.hasOwn(QUESTIONS, r.review_reason)
+function questionFor(r) {
+  if (routesToExit(r).length) {
+    return {
+      title: "Which route was it?",
+      detail: "There is no exit tap. These routes go to where you probably got off.",
+      needs: "exit",
+    };
+  }
+  return Object.hasOwn(QUESTIONS, r.review_reason)
     ? QUESTIONS[r.review_reason](r)
     : { title: "Which route was it?", needs: "route" };
+}
+
+/** The routes that could have been taken to a guessed exit, if there are several. */
+function routesToExit(r) {
+  const routes = (r.status === "incomplete" && r.suggested_exit?.routes) || [];
+  return routes.length > 1 ? routes : [];
+}
 
 /** Rides between the same stops that could have been the same routes are asked about together. */
 function shareKey(r) {
@@ -1028,8 +1081,9 @@ function optionHtml(ride, { action, name, why, route = null, direction = null })
     </button>`;
 }
 
+const times = (n) => (n === 1 ? "once" : `${n} times`);
+
 function routeOptionHtml(ride, c) {
-  const times = (n) => (n === 1 ? "once" : `${n} times`);
   const elsewhere = Number(/(\d+)× overall/.exec(c.reason || "")?.[1]) || 0;
   let why = "Runs between these stops";
   if (c.history_count) why = `You took it here ${times(c.history_count)}`;
@@ -1043,6 +1097,23 @@ function routeOptionHtml(ride, c) {
   });
 }
 
+/** One of several routes that could have been taken to a guessed exit. */
+const routeToExitHtml = (ride, c) =>
+  optionHtml(ride, {
+    action: "pick-route-to-exit",
+    route: c.route,
+    direction: c.direction,
+    name: nameText(c.direction),
+    why: `To ${stopText(c.exit_stop)}${c.history_count ? `. You took it ${times(c.history_count)}` : ""}`,
+  });
+
+const EXIT_REASONS = {
+  same_trip: "You got off there on the same trip before",
+  next_boarding: "Your next ride began there",
+  across_the_road: "Your next ride began across the road",
+  past_rides: "Your usual ride from here",
+};
+
 /** The likely answers as buttons, best one first. */
 function optionsHtml(r, needs) {
   if (needs === "pick") return (r.candidate_routes || []).map((c) => routeOptionHtml(r, c)).join("");
@@ -1050,12 +1121,15 @@ function optionsHtml(r, needs) {
   if (needs === "ride") return optionHtml(r, { action: "delete-ride", name: "No, leave it out" });
   const exit = needs === "exit" && r.suggested_exit;
   if (!exit) return "";
+  const routes = routesToExit(r);
+  if (routes.length) return routes.map((c) => routeToExitHtml(r, c)).join("");
+  const length = lengthText(exit.duration_seconds);
   return optionHtml(r, {
     action: "accept-exit",
     route: exit.route,
     direction: exit.direction,
     name: stopText(exit.exit_stop),
-    why: `Your usual ride from here, about ${lengthText(exit.duration_seconds)}`,
+    why: [EXIT_REASONS[exit.method], length && `About ${length}`].filter(Boolean).join(". "),
   });
 }
 
@@ -1121,11 +1195,70 @@ function pickQuestion() {
   if (isNext) state.askedAt = performance.now();
 }
 
+/** The guesses that one click accepts: the likely ones first, then the rest. */
+function nextToFill() {
+  const likely = listGuessedRides(state.ledger, { onlyStrong: true });
+  const rides = likely.length ? likely : listGuessedRides(state.ledger);
+  const exits = countExits(rides);
+  const kind = exits === rides.length ? "exit" : exits === 0 ? "route" : "answer";
+  const rough = rides.length === 1 ? "1 rough guess" : `${rides.length} rough guesses`;
+  const isLikely = likely.length > 0;
+  return { rides, isLikely, label: `Fill in ${isLikely ? plural(rides.length, `likely ${kind}`) : rough}` };
+}
+
+const countExits = (rides) => rides.filter((r) => r.status === "incomplete").length;
+
+function fillIn() {
+  const { ledger, patterns, filled: before } = state;
+  if (before && performance.now() - before.at < 600) return; // the second half of a double click
+  const { rides } = nextToFill();
+  const undo = acceptGuesses(ledger, rides, patterns);
+  state.filled = { ledger, count: rides.length, undo, before, at: performance.now() };
+  hideToast();
+  commit(""); // the line above the calendar says it, next to its Undo
+  $("undo-fill-btn").focus({ preventScroll: true });
+}
+
+/** Takes back the last click. An earlier one can be taken back after that. */
+function undoFill() {
+  const { undo: takeBack, before } = state.filled;
+  const count = takeBack();
+  state.filled = before;
+  commit(`${plural(count, "ride")} back to how ${count === 1 ? "it was" : "they were"}.`);
+  $("fill-btn").focus({ preventScroll: true });
+}
+
 function queueText() {
   const { questions } = state;
   const rides = questions.reduce((sum, q) => sum + q.rides.length, 0);
-  if (questions.length < rides) return `${plural(questions.length, "question")} about ${rides} rides`;
+  if (!rides) return "Every ride has a route now";
+  if (questions.length * 2 <= rides) return `${plural(questions.length, "question")} about ${rides} rides`;
   return rides === 1 ? "1 ride needs your answer" : `${rides} rides need your answer`;
+}
+
+/** The line above the calendar: what is unanswered, and the guesses that can fill it in. */
+function renderQueueBar(isOpen) {
+  if (state.filled?.ledger !== state.ledger) state.filled = null;
+  const { questions, filled } = state;
+  const { rides, isLikely, label } = nextToFill();
+  const guessed = listGuessedRides(state.ledger);
+  const basis = countExits(guessed) * 2 > guessed.length ? "where you got on next" : "your other rides";
+  $("queue-bar").classList.toggle("hidden", !questions.length && !filled);
+  $("queue-icon").setAttribute("href", questions.length ? "#i-ask" : "#i-check");
+  $("queue-heading").textContent = queueText();
+
+  $("fill-note").classList.toggle("hidden", !filled && !rides.length);
+  $("fill-text").textContent = filled
+    ? `Filled in ${filled.count}, marked as guessed.`
+    : `Outlined rides are guesses, based on ${basis}.`;
+  $("undo-fill-btn").classList.toggle("hidden", !filled);
+  $("fill-btn").textContent = label;
+  $("fill-btn").classList.toggle("btn-primary", isLikely);
+  $("fill-btn").classList.toggle("hidden", !rides.length);
+
+  $("queue-toggle-btn").textContent = isOpen ? "Close" : "Answer";
+  $("queue-toggle-btn").setAttribute("aria-expanded", String(isOpen));
+  $("queue-toggle-btn").classList.toggle("hidden", !questions.length);
 }
 
 function renderQueue() {
@@ -1135,10 +1268,7 @@ function renderQueue() {
   const isOpen = state.areQuestionsOpen && questions.length > 0;
   state.areQuestionsOpen = isOpen;
 
-  $("queue-bar").classList.toggle("hidden", questions.length === 0);
-  $("queue-heading").textContent = queueText();
-  $("queue-toggle-btn").textContent = isOpen ? "Close" : "Answer";
-  $("queue-toggle-btn").setAttribute("aria-expanded", String(isOpen));
+  renderQueueBar(isOpen);
   $("queue-section").classList.toggle("hidden", !isOpen);
 
   const rides = isOpen ? questions[askAt].rides : null;
@@ -1378,7 +1508,7 @@ function openRide(id, { inFull = openedRide.id === id && openedRide.inFull } = {
   }
   Object.assign(openedRide, { id, inFull });
   const asks = isWaiting(ride) && !inFull;
-  const title = asks ? questionFor(ride).title : hasRoute(ride) ? directionText(ride) || ride.route : routeText(ride);
+  const title = asks ? questionFor(ride).title : rideName(ride);
   $("modal-title").innerHTML = `${asks ? "" : badge(ride)}<span>${escapeHtml(title)}</span>`;
   $("modal-when").textContent = rideWhen(ride);
   $("modal-question").classList.toggle("hidden", !asks);
@@ -1466,6 +1596,14 @@ const ACTIONS = {
   "pick-route": (el) => {
     const { route, direction } = el.dataset;
     change(ridesOf(el), { route, direction, status: "confirmed" }, { isFromCard: isOnCard(el) });
+  },
+  "pick-route-to-exit": (el, id) => {
+    const { route, direction } = el.dataset;
+    const { suggested_exit: guess } = findRide(id);
+    const { exit_stop } = guess.routes.find((c) => routeKey(c) === routeKey({ route, direction }));
+    const end_time = exit_stop === guess.exit_stop ? guess.end_time : null;
+    const answer = { route, direction, exit_stop, end_time, status: "confirmed" };
+    change([findRide(id)], answer, { isFromCard: isOnCard(el) });
   },
   "confirm-ride": (el) => change(ridesOf(el), { status: "confirmed" }, { isFromCard: isOnCard(el) }),
   "accept-exit": (el, id) => {
@@ -1579,13 +1717,14 @@ $("leave-sample-btn").addEventListener("click", leaveSample);
 $("backup-btn").addEventListener("click", saveBackup);
 $("clear-data-btn").addEventListener("click", deleteEverything);
 $("toggle-log-btn").addEventListener("click", () => $("parse-output-box").showModal());
-$("toggle-import-opts-btn").addEventListener("click", () => $("import-options").classList.toggle("hidden"));
 for (const id of ["how-btn", "import-note-how-btn"]) $(id).addEventListener("click", showHow);
 $("import-note-close").addEventListener("click", () => showImportNote(""));
 $("more-menu").addEventListener("click", (e) => {
   if (e.target.closest("button")) $("more-menu").hidePopover();
 });
 
+$("fill-btn").addEventListener("click", fillIn);
+$("undo-fill-btn").addEventListener("click", undoFill);
 $("queue-toggle-btn").addEventListener("click", () => {
   state.areQuestionsOpen = !state.areQuestionsOpen;
   renderQueue();
@@ -1646,15 +1785,24 @@ $("copy-text-btn").addEventListener("click", async () => {
   }
 });
 
+/** Downloads hold only what is certain or accepted. */
+function saved(name) {
+  const hasGuesses = state.rides.some(isSuggested);
+  showToast(`Saved ${name}.${hasGuesses ? " Guesses you have not accepted are not in it." : ""}`);
+}
+
 const DOWNLOADS = {
   png: (btn, name) =>
     whileBusy(btn, "Drawing the picture…", async () => {
-      download(await renderCalendarPngBlob(state.calendar), name);
-      showToast(`Saved ${name}.`);
+      const [year, month] = state.month.split("-").map(Number);
+      const calendar = buildMonthCalendarPayloadFromRides(state.ledger.rides, year, month);
+      download(await renderCalendarPngBlob(calendar), name);
+      saved(name);
     }),
   csv: (btn, name) => {
-    download(new Blob([ridesToCsvString(state.rides)], { type: "text/csv;charset=utf-8" }), name);
-    showToast(`Saved ${name}.`);
+    const rides = listRidesForMonth(state.ledger, state.month);
+    download(new Blob([ridesToCsvString(rides)], { type: "text/csv;charset=utf-8" }), name);
+    saved(name);
   },
 };
 for (const btn of document.querySelectorAll("[data-download]")) {

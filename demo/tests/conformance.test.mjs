@@ -9,10 +9,12 @@ import test from "node:test";
 
 import { buildMonthCalendarPayloadFromRides } from "../js/calendar.js";
 import {
+  acceptGuesses,
   applyExitSuggestion,
   createLedger,
   disambiguateRide,
   ingestCsvFiles,
+  listGuessedRides,
   restoreRide,
   softDeleteRide,
   updateRide,
@@ -42,10 +44,16 @@ function run(ledger, step) {
     if (step.import) {
       const text = [step.header ?? HEADER, ...step.import].join("\n") + "\n";
       const { auto_pick_first = false, allow_time_shift = false } = step.options ?? {};
-      return ingestCsvFiles(ledger, [{ name: "arc.csv", text }], PATTERNS, {
-        autoPickFirst: auto_pick_first,
+      const { status } = ingestCsvFiles(ledger, [{ name: "arc.csv", text }], PATTERNS, {
         allowTimeShift: allow_time_shift,
-      }).status;
+      });
+      if (auto_pick_first) {
+        // What the server's auto-pick does while importing, the page does when asked to.
+        const likely = listGuessedRides(ledger, { onlyStrong: true });
+        const routes = likely.filter((ride) => ride.status === "needs_disambiguation");
+        acceptGuesses(ledger, routes, PATTERNS);
+      }
+      return status;
     }
     let ride;
     if (step.edit) ride = updateRide(ledger, idOf(step.edit), step.set, PATTERNS);
@@ -62,6 +70,14 @@ function run(ledger, step) {
   }
 }
 
+/** The strong guess for a waiting ride, or null. */
+function likely({ status, candidate_routes: [first], suggested_exit: exit }) {
+  if (status === "incomplete") {
+    return exit?.strong ? `${exit.route} (${exit.direction}) to ${exit.exit_stop}` : null;
+  }
+  return first?.strong ? `${first.route} (${first.direction})` : null;
+}
+
 for (const { name, steps, rides: expected } of SUITE.cases) {
   test(name, () => {
     const ledger = createLedger();
@@ -70,7 +86,7 @@ for (const { name, steps, rides: expected } of SUITE.cases) {
     }
     const seen = sortedRides(ledger).map((ride, i) => {
       const candidates = ride.candidate_routes.map((c) => `${c.route} (${c.direction})`);
-      const fields = { ...ride, candidates };
+      const fields = { ...ride, candidates, likely: likely(ride) };
       return Object.fromEntries(Object.keys(expected[i] ?? {}).map((key) => [key, fields[key]]));
     });
     assert.deepEqual(seen, expected);

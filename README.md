@@ -16,7 +16,7 @@ Access it from any device where you are signed into Google to run `transit` sync
 - **Strict route matching:**
   - Uses Arc's `Service Type` (`ETS LRT` vs `ETS Local`) to prevent bus/LRT cross-matches.
   - Rejects `entry == exit`, handles loop routes across all stop occurrences, and asks you about `RSFS Default Location` taps and impossible durations instead of guessing.
-- **History-ranked disambiguation & missing-tap suggestions:** candidate routes are ranked by your personal riding frequency (stop pair, hour window, weekday), and missing tap-offs show a 1-click historical exit suggestion.
+- **Guesses that stay guesses:** candidate routes are ranked by your own past rides (stop pair, hour, weekday). The public page also guesses a missing exit from where you got on next, however long the gap. A guess counts as likely only if one route fits or your past rides clearly favour one (at least 3 rides, and 4 of 5). Nothing is filled in until you accept it, accepted guesses stay marked, a real exit tap replaces them, and no guess is ever used as history for the next one.
 - **Low-RAM PNG calendar renderer:** renders monthly calendar PNGs with **Pillow** (~10 MB RAM) instead of Matplotlib (~154 MB RAM), preserving the exact per-month color palette, route sort order, and +40% direction shading from `visualize_calendar.py`.
 - **Google OAuth2 (PKCE) with strict email allowlist:** locked to `ALLOWED_GOOGLE_EMAILS`, with a `users` table and `user_id` foreign keys ready for multi-user support later.
 - **Explicit `America/Edmonton` timezone:** fetch windows and month boundaries never drift on a UTC Linux VM.
