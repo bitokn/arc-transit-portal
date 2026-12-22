@@ -17,7 +17,12 @@ import {
   softDeleteRide,
   updateRide,
 } from "../js/ledger.js";
-import { buildPatternsFromBundle, extractBay, normalizeStopName } from "../js/transit.js";
+import {
+  buildPatternsFromBundle,
+  extractBay,
+  linkedStops,
+  normalizeStopName,
+} from "../js/transit.js";
 
 const SUITE = JSON.parse(
   fs.readFileSync(new URL("../../conformance/cases.json", import.meta.url), "utf8")
@@ -77,6 +82,14 @@ test("stop names", () => {
     assert.deepEqual([normalizeStopName(name), extractBay(name)], [normalized, bay]);
   }
 });
+
+for (const { name, stop, is_lrt: isLrt = null, before = false, stops, contains } of SUITE.linked_stops) {
+  test(`linked stops: ${name}`, () => {
+    const seen = linkedStops(stop, PATTERNS, { isLrt, before });
+    if (contains) assert.ok(seen.includes(contains));
+    else assert.deepEqual(seen, stops);
+  });
+}
 
 for (const { name, year, month, rides, expected } of SUITE.calendar_cases) {
   test(`calendar: ${name}`, () => {

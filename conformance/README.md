@@ -15,11 +15,14 @@ engines.**
   - `import`: the lines of an Arc export, newest first, as myarc.ca writes them. Optional `header`
     and `options` (`auto_pick_first`, `allow_time_shift`).
   - `edit` (with `set`), `choose` (with `route` and `direction`), `accept_suggestion`, `delete`,
-    `restore`: what a person does to the ride that was boarded at the given time.
+    `restore`: what a person does to the ride that was boarded at the given time. Confirming a
+    ride without a route looks the route up from its stops. Setting a waiting status asks about the
+    ride again, as if it were new; that is how the server undoes an answer.
   - `result`: `ok` if left out, or `warning` (import blocked) or `error` (refused, nothing saved).
 - `rides` is the whole ledger afterwards, deleted rides included, ordered by boarding time. Only
   the fields listed for a ride are compared. `candidates` is its route choices, in order.
 
-`patterns` is the timetable all cases use. LRT lines come from each engine. `calendar_cases` pins
+`patterns` is the timetable all cases use. LRT lines come from each engine. `linked_stops` says
+which stops a ride from (or, with `before`, to) a stop can have at its other end. `calendar_cases` pins
 per-month route colors, direction shading, ride ordering, and Monday-first week layouts across
 `app/calendar_render.py` and `demo/js/calendar.js`.

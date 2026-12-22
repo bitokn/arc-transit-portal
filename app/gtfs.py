@@ -19,7 +19,7 @@ import time
 import zipfile
 from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -397,17 +397,21 @@ def load_timetable_archive(
     cache_dir: Path,
     *,
     refresh: bool = False,
+    download: bool = True,
     today: dt.date | None = None,
     feed_url: str = FEED_URL,
 ) -> TimetableArchive:
     """Indexes the current timetable plus archived past snapshots from cache_dir/history/.
 
     Archived JSON files are indexed from their filenames and only read and parsed into
-    RoutePattern objects when a ride date actually falls inside that timetable.
+    RoutePattern objects when a ride date actually falls inside that timetable. With
+    `download=False` it uses what is on disk and never waits for a download.
     """
-    with _cache_lock(cache_dir):
-        current_data = _load_pattern_data(
-            cache_dir, refresh=refresh, today=today, feed_url=feed_url
+    with _cache_lock(cache_dir) if download else nullcontext():
+        current_data = (
+            _load_pattern_data(cache_dir, refresh=refresh, today=today, feed_url=feed_url)
+            if download
+            else _saved_pattern_data(cache_dir)
         )
         current_ver = str(current_data.get("feed_version") or "")
         current_start = _parse_feed_date(current_data.get("feed_start_date"))
@@ -470,6 +474,14 @@ def load_timetable_archive(
                     )
 
     return TimetableArchive(current=current_snap, snapshots=snapshots)
+
+
+def _saved_pattern_data(cache_dir: Path) -> dict:
+    try:
+        data = json.loads((cache_dir / "bus_patterns.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def _load_pattern_data(

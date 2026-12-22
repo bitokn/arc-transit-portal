@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
@@ -116,3 +117,59 @@ def test_a_correction_that_cannot_be_used_is_reported_and_the_rest_applied(clien
     )
     ride = _only_ride(client)
     assert (ride["route"], ride["end_time"]) == ("X9", "2030-01-15T09:10:00")
+
+
+def test_an_edit_uses_the_saved_timetable_and_never_waits_for_a_download(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    upload(client, tap("08:45 AM", "entry", STOP_A))
+    ride = _only_ride(client)
+    long_ago = 1_000_000_000  # old enough that a sync would fetch a new timetable
+    os.utime(tmp_path / "gtfs_cache" / "GTFS.zip", (long_ago, long_ago))
+
+    def refuse(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("an edit asked the network")
+
+    monkeypatch.setattr("app.gtfs.requests.get", refuse)
+    changes = {"exit_stop": STOP_B, "status": "confirmed"}
+    resp = client.patch(f"/api/rides/{ride['id']}", json=changes)
+    assert resp.json()["ride"]["route"] == "5"
+
+
+def test_an_edit_without_any_timetable_keeps_the_answer_and_the_question(
+    client: TestClient, tmp_path: Path
+):
+    upload(client, tap("08:45 AM", "entry", STOP_A))
+    ride = _only_ride(client)
+    cache = tmp_path / "gtfs_cache"
+    for name in ("GTFS.zip", "bus_patterns.json", "history"):
+        (cache / name).rename(cache / f"{name}.gone")
+
+    changes = {"exit_stop": STOP_B, "status": "confirmed"}
+    resp = client.patch(f"/api/rides/{ride['id']}", json=changes)
+    assert resp.status_code == 200
+    ride = _only_ride(client)
+    assert (ride["exit_stop"], ride["route"]) == (STOP_B, None)
+    assert ride["status"] == "needs_review"
+
+
+def test_the_choices_for_a_ride_fit_its_other_stop(client: TestClient):
+    upload(client, tap("08:45 AM", "entry", STOP_A))
+    ride = _only_ride(client)
+    choices = client.get(f"/api/rides/{ride['id']}/choices").json()
+    assert STOP_B in choices["exit_stops"]
+    assert STOP_A not in choices["exit_stops"]
+    assert choices["entry_stops"] == []
+    assert {"route": "5", "direction": "Coliseum"} in choices["routes"]
+    assert not any("Line" in choice["route"] for choice in choices["routes"])  # it was a bus
+
+    client.patch(f"/api/rides/{ride['id']}", json={"exit_stop": STOP_B})
+    choices = client.get(f"/api/rides/{ride['id']}/choices").json()
+    assert STOP_A in choices["entry_stops"]
+
+
+def test_the_choices_for_a_ride_are_private(client: TestClient):
+    ride = _add_ride(client)
+    assert client.get(f"/api/rides/{ride['id'] + 1}/choices").status_code == 404
+    client.post("/auth/logout")
+    assert client.get(f"/api/rides/{ride['id']}/choices").status_code == 401

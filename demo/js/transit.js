@@ -26,15 +26,18 @@ export const LRT_STATION_TO_TC = Object.fromEntries(
   Object.entries(TC_TO_LRT_STATION).map(([tc, stn]) => [stn, tc])
 );
 
-export function normalizeStopName(name) {
-  const cleaned = String(name || "")
+/** Normalizes whitespace and strips a trailing "Bay X". */
+export function stopWithoutBay(name) {
+  return String(name || "")
     .replaceAll("\u00a0", " ")
     .trim()
     .split(/\s+/)
     .filter(Boolean)
-    .join(" ");
-  return cleaned.replace(BAY_RE, "").toLowerCase();
+    .join(" ")
+    .replace(BAY_RE, "");
 }
+
+export const normalizeStopName = (name) => stopWithoutBay(name).toLowerCase();
 
 export function extractBay(name) {
   const cleaned = String(name || "")
@@ -171,6 +174,27 @@ export function buildLrtPatterns() {
     RoutePattern.create("Valley Line", "Mill Woods", valleyStops, { isLrt: true }),
     RoutePattern.create("Valley Line", "102 Street", [...valleyStops].reverse(), { isLrt: true }),
   ];
+}
+
+/**
+ * Where a ride from this stop can end without changing, or, with `before`, where a ride to it can
+ * have begun. Alphabetical and without bay letters.
+ */
+export function linkedStops(stop, patterns, { isLrt = null, before = false } = {}) {
+  const normStop = normalizeStopName(stop);
+  const names = new Map();
+  for (const pattern of patterns) {
+    if ((isLrt !== null && pattern.isLrt !== isLrt) || !pattern.stopSet.has(normStop)) continue;
+    const linked = before
+      ? pattern.stops.slice(0, pattern.normalizedStops.lastIndexOf(normStop))
+      : pattern.stops.slice(pattern.normalizedStops.indexOf(normStop) + 1);
+    for (const name of linked) {
+      const key = normalizeStopName(name);
+      if (!names.has(key)) names.set(key, stopWithoutBay(name));
+    }
+  }
+  names.delete(normStop);
+  return [...names.keys()].sort().map((key) => names.get(key));
 }
 
 export function buildPatternsFromBundle(bundleData) {

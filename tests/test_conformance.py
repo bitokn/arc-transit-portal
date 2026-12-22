@@ -11,7 +11,13 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.calendar_render import build_month_calendar_payload_from_rides
-from app.transit import extract_bay, normalize_stop_name
+from app.transit import (
+    RoutePattern,
+    build_lrt_patterns,
+    extract_bay,
+    linked_stops,
+    normalize_stop_name,
+)
 from tests.helpers import ARC_HEADER, signed_in_client
 
 SUITE = json.loads(
@@ -80,6 +86,15 @@ def test_case(case: dict[str, Any], tmp_path: Path):
 @pytest.mark.parametrize(("name", "normalized", "bay"), SUITE["stop_names"])
 def test_stop_names(name: str, normalized: str, bay: str):
     assert (normalize_stop_name(name), extract_bay(name)) == (normalized, bay)
+
+
+@pytest.mark.parametrize("case", SUITE["linked_stops"], ids=lambda case: case["name"])
+def test_linked_stops(case: dict[str, Any]):
+    patterns = [RoutePattern.create(p["route"], p["dir"], p["stops"]) for p in SUITE["patterns"]]
+    patterns += build_lrt_patterns()
+    options = {key: case[key] for key in ("is_lrt", "before") if key in case}
+    stops = linked_stops(case["stop"], patterns, **options)
+    assert case["contains"] in stops if "contains" in case else stops == case["stops"]
 
 
 @pytest.mark.parametrize("case", SUITE["calendar_cases"], ids=lambda case: case["name"])
