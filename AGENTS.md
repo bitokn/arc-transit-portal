@@ -1,0 +1,55 @@
+# AGENTS.md
+
+Guidelines for anyone (human or agent) maintaining `bitokn/arc-transit-portal`.
+
+## Architecture & Direction
+
+1. **The browser version (`demo/`) is the public product.** Anyone can use it on GitHub Pages, and
+   their rides never leave their device (enforced by a strict CSP `<meta>` policy and self-hosted
+   assets).
+2. **The server (`app/`) is a private single-owner sync box.** It fetches from `myarc.ca`, stores
+   the owner's SQLite ledger, and serves the phone widget. It exposes no public converter or API
+   explorer to strangers.
+3. **One shared specification keeps both engines aligned:** `conformance/cases.json` defines tap
+   pairing, route matching, merging, ride editing, stop normalization, and calendar layout/color
+   parity across both Python (`app/`) and JavaScript (`demo/js/`).
+4. **Fail closed when uncertain.** Refuse to start on unsafe server configuration, keep ambiguous
+   or incomplete rides in the review queue instead of auto-confirming guesses, and never report
+   success when a save or import failed.
+5. **Do not merge the two UIs or rewrite one engine into the other language** without explicit
+   owner approval.
+
+## Operational & Privacy Rules
+
+- **The owner merges and deploys.** Never push to `main`, deploy to the live VM, or touch the
+  production ledger without explicit go-ahead for that step.
+- **Never log in to `myarc.ca` from tests or experiments.** Repeated failed logins can lock the
+  owner's real account. Always use mocked HTTP sessions in tests.
+- **No real personal data anywhere.** Never put real Arc exports, ledgers, personal emails, tokens,
+  IP addresses, or real ride details into the repository, issues, pull requests, or logs.
+- **Schema changes use `PRAGMA user_version` migrations.** Add a new numbered migration step in
+  `app/db.py` (`MIGRATIONS`) so existing databases upgrade atomically in a transaction.
+- **Keep middleware as plain ASGI.** Avoid `@app.middleware("http")` (`BaseHTTPMiddleware`), which
+  interferes with `BodyLimitMiddleware` 413 responses.
+- **Keep `app/main.py` side-effect free at import time.** Start uvicorn with
+  `--factory app.main:create_app`.
+- **Keep dependencies and CI actions pinned.** Update `requirements.lock`, `requirements-dev.lock`
+  (verified for Python 3.11.2+ and 3.12), and full 40-character GitHub Action commit SHAs.
+
+## Development Workflow
+
+- **Never skip or weaken existing tests to get a pass.**
+- **To change ride pairing, matching, merging, editing, or calendar rules:** update
+  `conformance/cases.json` first, then update both Python and JavaScript engines until both pass.
+- **Keep pull requests small and focused** (one change or finding per PR) and state clearly what
+  was tested and what could not be verified locally.
+- **Run all checks before committing:**
+
+```bash
+ruff check app scripts tests
+ruff format --check app scripts tests
+mypy
+pytest -v
+node --test demo/tests/*.test.mjs
+python3 scripts/build_demo_data.py --offline
+```
