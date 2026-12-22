@@ -75,33 +75,67 @@ def verify_patterns_bundle(data: dict) -> None:
             raise ValueError(f"Invalid bus pattern entry at index {idx}")
 
 
-def ensure_demo_patterns(*, offline: bool = False, cache_dir: Path | None = None) -> dict:
+def _timetable_content(data: dict) -> dict:
+    """Returns timetable payload excluding build timestamp so unchanged feeds produce zero diff."""
+    return {k: v for k, v in data.items() if k != "built_at"}
+
+
+def ensure_demo_patterns(
+    *, offline: bool = False, strict: bool = False, cache_dir: Path | None = None
+) -> dict:
     """Writes demo/data/bus_patterns.json from ETS GTFS, or uses the committed snapshot offline."""
+    import tempfile
+
     DEMO_DATA_DIR.mkdir(parents=True, exist_ok=True)
-    work_cache = cache_dir or Path("/tmp/arc_demo_gtfs_cache")
+    tmp_ctx = tempfile.TemporaryDirectory() if (strict and cache_dir is None) else None
+    work_cache = (
+        Path(tmp_ctx.name)
+        if tmp_ctx is not None
+        else (cache_dir or Path("/tmp/arc_demo_gtfs_cache"))
+    )
 
     data: dict | None = None
-    if not offline:
-        try:
-            _, data = load_all_patterns(work_cache, refresh=True)
-            verify_patterns_bundle(data)
-            PATTERNS_OUT.write_text(
-                json.dumps(data, separators=(",", ":")),
-                encoding="utf-8",
-            )
-            print(
-                f"Wrote {PATTERNS_OUT.relative_to(REPO_ROOT)} "
-                f"(feed_version={data.get('feed_version')}, "
-                f"trips={len(data.get('trips', []))}, "
-                f"bytes={PATTERNS_OUT.stat().st_size:,})"
-            )
-        except (GTFSError, OSError, ValueError) as exc:
-            if not PATTERNS_OUT.exists():
-                raise RuntimeError(
-                    f"Failed to download ETS GTFS and no fallback {PATTERNS_OUT} exists: {exc}"
-                ) from exc
-            print(f"Warning: GTFS refresh skipped ({exc}); using committed {PATTERNS_OUT.name}.")
-            data = None
+    try:
+        if not offline:
+            try:
+                _, fresh = load_all_patterns(work_cache, refresh=True)
+                verify_patterns_bundle(fresh)
+                existing: dict | None = None
+                if PATTERNS_OUT.exists():
+                    try:
+                        existing = json.loads(PATTERNS_OUT.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        existing = None
+                if existing is not None and _timetable_content(fresh) == _timetable_content(
+                    existing
+                ):
+                    print(
+                        f"ETS timetable unchanged (feed_version={existing.get('feed_version')}); "
+                        f"keeping committed {PATTERNS_OUT.name}."
+                    )
+                    data = existing
+                else:
+                    PATTERNS_OUT.write_text(
+                        json.dumps(fresh, separators=(",", ":")),
+                        encoding="utf-8",
+                    )
+                    print(
+                        f"Wrote {PATTERNS_OUT.relative_to(REPO_ROOT)} "
+                        f"(feed_version={fresh.get('feed_version')}, "
+                        f"trips={len(fresh.get('trips', []))}, "
+                        f"bytes={PATTERNS_OUT.stat().st_size:,})"
+                    )
+                    data = fresh
+            except (GTFSError, OSError, ValueError) as exc:
+                if strict or not PATTERNS_OUT.exists():
+                    raise RuntimeError(f"Failed to refresh ETS GTFS timetable: {exc}") from exc
+                print(
+                    f"Warning: GTFS refresh skipped ({exc}); using committed {PATTERNS_OUT.name}."
+                )
+                data = None
+    finally:
+        if tmp_ctx is not None:
+            tmp_ctx.cleanup()
 
     if data is None:
         if not PATTERNS_OUT.exists():
@@ -503,9 +537,14 @@ def main() -> int:
         action="store_true",
         help="Use committed bus_patterns.json without network fetch",
     )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Fail instead of falling back to committed JSON if live GTFS download fails",
+    )
     args = parser.parse_args()
 
-    bundle_data = ensure_demo_patterns(offline=args.offline)
+    bundle_data = ensure_demo_patterns(offline=args.offline, strict=args.strict)
     print(
         f"Verified {PATTERNS_OUT.relative_to(REPO_ROOT)} "
         f"(feed_version={bundle_data.get('feed_version')}, "

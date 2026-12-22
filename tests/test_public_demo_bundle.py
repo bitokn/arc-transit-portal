@@ -4,9 +4,16 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 from pathlib import Path
+from unittest.mock import patch
 
+import pytest
+
+from app.gtfs import GTFSError
+from scripts import build_demo_data
 from scripts.build_demo_data import (
+    ensure_demo_patterns,
     generate_synthetic_sample_csv,
     sample_fixture_patterns,
     verify_patterns_bundle,
@@ -113,3 +120,103 @@ def test_no_personal_identifiers_or_secrets_in_public_demo_or_tracked_configs():
             # Ignore version-like numbers in bus_patterns.json; check dotted quads in docs/config/UI
             if path.name != "bus_patterns.json":
                 assert ip in allowed_doc_ips, f"Found non-documentation IPv4 '{ip}' in {rel}"
+
+
+def test_ensure_demo_patterns_strict_fails_on_download_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    existing = json.loads((DEMO_DIR / "data" / "bus_patterns.json").read_text(encoding="utf-8"))
+    out_file = tmp_path / "bus_patterns.json"
+    out_file.write_text(json.dumps(existing, separators=(",", ":")), encoding="utf-8")
+    monkeypatch.setattr(build_demo_data, "DEMO_DATA_DIR", tmp_path)
+    monkeypatch.setattr(build_demo_data, "PATTERNS_OUT", out_file)
+
+    with (
+        patch.object(build_demo_data, "load_all_patterns", side_effect=GTFSError("network down")),
+        pytest.raises(RuntimeError, match="network down"),
+    ):
+        ensure_demo_patterns(offline=False, strict=True, cache_dir=tmp_path / "cache")
+
+
+def test_ensure_demo_patterns_skips_write_when_only_built_at_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    existing = json.loads((DEMO_DIR / "data" / "bus_patterns.json").read_text(encoding="utf-8"))
+    out_file = tmp_path / "bus_patterns.json"
+    original_text = json.dumps(existing, separators=(",", ":"))
+    out_file.write_text(original_text, encoding="utf-8")
+    monkeypatch.setattr(build_demo_data, "DEMO_DATA_DIR", tmp_path)
+    monkeypatch.setattr(build_demo_data, "PATTERNS_OUT", out_file)
+
+    same_timetable_newer_ts = {**existing, "built_at": "2099-01-01T00:00:00+00:00"}
+    with patch.object(
+        build_demo_data, "load_all_patterns", return_value=([], same_timetable_newer_ts)
+    ):
+        ensure_demo_patterns(offline=False, strict=True, cache_dir=tmp_path / "cache")
+
+    # File must stay byte-identical so refresh-gtfs does not open a no-op PR
+    assert out_file.read_text(encoding="utf-8") == original_text
+
+
+def test_refresh_gtfs_workflow_shell_safety_strict_mode_and_second_run_push(tmp_path: Path):
+    refresh_yml = (REPO_ROOT / ".github" / "workflows" / "refresh-gtfs.yml").read_text(
+        encoding="utf-8"
+    )
+    assert "build_demo_data.py --strict" in refresh_yml
+
+    # No step outputs may be interpolated directly inside run: scripts (pass through env: instead)
+    in_run = False
+    run_indent = 0
+    for line in refresh_yml.splitlines():
+        m = re.match(r"^(\s*)run:\s*(.*)$", line)
+        if m:
+            in_run = m.group(2).strip() in {"|", ">", "|-", ">-"}
+            run_indent = len(m.group(1))
+            assert "${{ steps.diff.outputs." not in m.group(2), line
+            continue
+        if in_run:
+            if line.strip() and len(line) - len(line.lstrip()) <= run_indent:
+                in_run = False
+            else:
+                assert "${{ steps.diff.outputs." not in line, (
+                    f"Unsafe direct interpolation in run block: {line}"
+                )
+
+    # Extract the push section of refresh-gtfs.yml and run it twice from single-branch clones
+    # (just like actions/checkout@v4 does on scheduled runs 1 and 2).
+    m_push = re.search(
+        r"(BRANCH=\"chore/refresh-gtfs\".*?git push[^\n]+)", refresh_yml, flags=re.DOTALL
+    )
+    assert m_push is not None
+    push_script = "\n".join(line.strip() for line in m_push.group(1).splitlines())
+
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(origin)], check=True)
+
+    seed = tmp_path / "seed"
+    subprocess.run(["git", "clone", str(origin), str(seed)], check=True)
+    subprocess.run(["git", "-C", str(seed), "config", "user.name", "test"], check=True)
+    subprocess.run(["git", "-C", str(seed), "config", "user.email", "t@example.com"], check=True)
+    (seed / "demo" / "data").mkdir(parents=True)
+    (seed / "demo" / "data" / "bus_patterns.json").write_text('{"v": 0}\n', encoding="utf-8")
+    subprocess.run(["git", "-C", str(seed), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(seed), "commit", "-m", "init"], check=True)
+    subprocess.run(["git", "-C", str(seed), "push", "-u", "origin", "main"], check=True)
+
+    for run_num in (1, 2):
+        work = tmp_path / f"run_{run_num}"
+        subprocess.run(
+            ["git", "clone", "--single-branch", "--branch", "main", str(origin), str(work)],
+            check=True,
+        )
+        (work / "demo" / "data" / "bus_patterns.json").write_text(
+            f'{{"v": {run_num}}}\n', encoding="utf-8"
+        )
+        res = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", push_script],
+            cwd=work,
+            env={"PATH": "/usr/bin:/bin", "FEED_VERSION": f"v{run_num}"},
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode == 0, f"Run {run_num} push failed:\n{res.stdout}\n{res.stderr}"

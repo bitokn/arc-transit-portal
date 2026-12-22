@@ -1,8 +1,10 @@
 name: Refresh ETS GTFS Timetable
 
-# Note: GitHub disables scheduled workflows in public repositories after 60 days
-# without repository activity. Re-enable in the Actions tab or trigger manually
-# via workflow_dispatch if the timetable stops updating.
+# Notes:
+# 1. Requires repository setting: Settings -> Actions -> General -> Workflow permissions ->
+#    "Allow GitHub Actions to create and approve pull requests".
+# 2. GitHub disables scheduled workflows in public repositories after 60 days without
+#    repository activity. Re-enable in the Actions tab or trigger via workflow_dispatch.
 on:
   schedule:
     - cron: "0 14 * * 1" # Mondays at 14:00 UTC
@@ -26,7 +28,7 @@ jobs:
           node-version: "22"
       - run: pip install -r requirements-dev.lock
       - name: Download latest ETS GTFS and rebuild demo/data/bus_patterns.json
-        run: python3 scripts/build_demo_data.py
+        run: python3 scripts/build_demo_data.py --strict
       - name: Check for timetable changes
         id: diff
         run: |
@@ -36,10 +38,12 @@ jobs:
             echo "changed=true" >> "$GITHUB_OUTPUT"
             python3 -c '
           import json
-          d = json.load(open("demo/data/bus_patterns.json"))
-          print("feed_version=" + str(d.get("feed_version", "")))
-          print("feed_start=" + str(d.get("feed_start_date", "")))
-          print("feed_end=" + str(d.get("feed_end_date", "")))
+          def clean(v):
+              return str(v or "").replace("\r", " ").replace("\n", " ").strip()
+          d = json.load(open("demo/data/bus_patterns.json", encoding="utf-8"))
+          print("feed_version=" + clean(d.get("feed_version")))
+          print("feed_start=" + clean(d.get("feed_start_date")))
+          print("feed_end=" + clean(d.get("feed_end_date")))
           print("pattern_count=" + str(len(d.get("trips", []))))
           ' >> "$GITHUB_OUTPUT"
           fi
@@ -56,23 +60,34 @@ jobs:
         if: steps.diff.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FEED_VERSION: ${{ steps.diff.outputs.feed_version }}
+          FEED_START: ${{ steps.diff.outputs.feed_start }}
+          FEED_END: ${{ steps.diff.outputs.feed_end }}
+          PATTERN_COUNT: ${{ steps.diff.outputs.pattern_count }}
         run: |
           BRANCH="chore/refresh-gtfs"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin "refs/heads/$BRANCH:refs/remotes/origin/$BRANCH" 2>/dev/null || true
+          if git show-ref --verify --quiet "refs/remotes/origin/$BRANCH"; then
+            LEASE="refs/heads/$BRANCH:$(git rev-parse "refs/remotes/origin/$BRANCH")"
+          else
+            LEASE="refs/heads/$BRANCH:"
+          fi
           git checkout -B "$BRANCH"
           git add demo/data/bus_patterns.json
-          git commit -m "Refresh ETS GTFS timetable (${{ steps.diff.outputs.feed_version }})"
-          git push --force-with-lease origin "$BRANCH"
+          git commit -m "Refresh ETS GTFS timetable ($FEED_VERSION)"
+          git push "--force-with-lease=$LEASE" origin "$BRANCH"
 
-          TITLE="Refresh ETS GTFS timetable (${{ steps.diff.outputs.feed_version }})"
-          BODY="Updates \`demo/data/bus_patterns.json\` from the live City of Edmonton GTFS feed.
-
-          - **Feed version:** \`${{ steps.diff.outputs.feed_version }}\`
-          - **Valid dates:** \`${{ steps.diff.outputs.feed_start }}\` to \`${{ steps.diff.outputs.feed_end }}\`
-          - **Bus patterns:** ${{ steps.diff.outputs.pattern_count }}
-
-          Both \`pytest -v\` and \`node --test demo/tests/*.test.mjs\` passed in this workflow."
+          TITLE="Refresh ETS GTFS timetable ($FEED_VERSION)"
+          BODY="$(printf '%s\n' \
+            'Updates `demo/data/bus_patterns.json` from the live City of Edmonton GTFS feed.' \
+            '' \
+            "- **Feed version:** \`$FEED_VERSION\`" \
+            "- **Valid dates:** \`$FEED_START\` to \`$FEED_END\`" \
+            "- **Bus patterns:** $PATTERN_COUNT" \
+            '' \
+            'Both `pytest -v` and `node --test demo/tests/*.test.mjs` passed in this workflow.')"
 
           EXISTING="$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')"
           if [ -n "$EXISTING" ]; then
