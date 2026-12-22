@@ -16,6 +16,7 @@ from dotenv import load_dotenv
 # Older copies of .env.example shipped this value, so anyone can sign sessions with it.
 PUBLISHED_PLACEHOLDER_SECRET = "change-me-to-a-long-random-string"
 MIN_SECRET_LENGTH = 32
+MIN_WIDGET_TOKEN_LENGTH = 16
 LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
@@ -121,6 +122,14 @@ def load_settings(env_file: str | Path | None = None) -> Settings:
             f"BASE_URL is localhost. BASE_URL is {base_url}. Set ALLOW_DEV_AUTH=false."
         )
 
+    widget_token = os.environ.get("WIDGET_TOKEN", "").strip()
+    if widget_token and len(widget_token) < MIN_WIDGET_TOKEN_LENGTH and not is_loopback_url(base_url):
+        raise ConfigError(
+            f"WIDGET_TOKEN must be a random value of at least {MIN_WIDGET_TOKEN_LENGTH} characters: "
+            "anyone who guesses it sees your recent rides. "
+            'Generate one: python3 -c "import secrets; print(secrets.token_urlsafe(32))"'
+        )
+
     allowed_emails = _parse_emails(os.environ.get("ALLOWED_GOOGLE_EMAILS"))
     owner_emails = _parse_emails(os.environ.get("MYARC_OWNER_EMAILS"))
 
@@ -144,5 +153,5 @@ def load_settings(env_file: str | Path | None = None) -> Settings:
         ),
         allow_dev_auth=allow_dev_auth,
         dev_auth_email=os.environ.get("DEV_AUTH_EMAIL", "dev@localhost").strip().lower(),
-        widget_token=os.environ.get("WIDGET_TOKEN", "").strip(),
+        widget_token=widget_token,
     )

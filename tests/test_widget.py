@@ -3,12 +3,24 @@
 from __future__ import annotations
 
 import datetime as dt
+import os
+import re
+import socket
+import subprocess
+import sys
 from pathlib import Path
 
+import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 from app.config import Settings
 from app.main import create_app
+from tests.helpers import OWNER, STOP_A, make_settings, signed_in_client, tap, upload
+
+ROOT = Path(__file__).parent.parent
+FRIEND = "a-friend@example.com"
+TOKEN = "a-widget-token-for-tests"
 
 
 def _build_widget_app(
@@ -210,3 +222,57 @@ def test_widget_cookie_auth_and_html(tmp_path: Path):
     png_resp = client.get("/api/widget/calendar.png?days=3")
     assert png_resp.status_code == 200
     assert png_resp.content.startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_the_token_never_reaches_the_server_log(tmp_path: Path):
+    """Uses the start command from the systemd unit, so it logs what the real server logs."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = str(probe.getsockname()[1])
+    unit = (ROOT / "deploy/bus-tracker.service").read_text(encoding="utf-8")
+    arguments = re.search(r"^ExecStart=\S+/uvicorn (.+)$", unit, re.MULTILINE).group(1)
+    env = os.environ | {
+        "BASE_URL": f"http://127.0.0.1:{port}",
+        "DATA_DIR": str(tmp_path),
+        "GTFS_CACHE_DIR": str(tmp_path),
+        "ALLOW_DEV_AUTH": "true",
+        "DEV_AUTH_EMAIL": OWNER,
+        "MYARC_OWNER_EMAILS": OWNER,
+        "MYARC_EMAIL": "",
+        "MYARC_PASSWORD": "",
+        "WIDGET_TOKEN": TOKEN,
+    }
+    log = tmp_path / "server.log"
+    with log.open("wb") as output:
+        server = subprocess.Popen(
+            [sys.executable, "-m", "uvicorn", *arguments.replace("8080", port).split()],
+            cwd=ROOT,
+            env=env,
+            stdout=output,
+            stderr=subprocess.STDOUT,
+        )
+    try:
+        waits_for_start = httpx.HTTPTransport(retries=6)
+        with httpx.Client(base_url=env["BASE_URL"], transport=waits_for_start) as http:
+            assert http.post("/auth/dev-login").status_code == 200
+            http.cookies.clear()
+            assert http.get(f"/api/widget?days=3&token={TOKEN}").status_code == 200
+            assert http.get(f"/api/widget/calendar.png?token={TOKEN}").status_code == 200
+    finally:
+        server.kill()
+        server.wait()
+    logged = log.read_text(encoding="utf-8")
+    assert "GET /api/widget?days=3&token=***" in logged
+    assert TOKEN not in logged
+
+
+@pytest.mark.parametrize("owners", [frozenset({OWNER}), frozenset()])
+def test_the_token_never_shows_someone_elses_rides(tmp_path: Path, owners: frozenset[str]):
+    both = {"allowed_google_emails": frozenset({OWNER, FRIEND}), "myarc_owner_emails": owners}
+    friend = signed_in_client(tmp_path, dev_auth_email=FRIEND, **both)
+    upload(friend, tap("08:45 AM", "entry", STOP_A))
+
+    settings = make_settings(tmp_path, widget_token=TOKEN, allow_dev_auth=False, **both)
+    resp = TestClient(create_app(settings)).get(f"/api/widget?token={TOKEN}")
+    assert resp.status_code == 404
+    assert STOP_A not in resp.text

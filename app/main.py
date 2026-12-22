@@ -68,8 +68,26 @@ PUBLIC_MAX_PNG_ROUTES = 60  # each one adds a legend row, so this bounds the ima
 PUBLIC_MAX_JOBS = 2
 PUBLIC_MAX_TRACKED_CLIENTS = 5000
 
+_WIDGET_TOKEN_IN_URL = re.compile(r"([?&]token=)[^&\s]+")
+
 # Google's error codes look like "access_denied". Anything else in ?error= did not come from Google.
 _OAUTH_ERROR_CODE = re.compile(r"[a-z_]{1,64}")
+
+
+class _HideWidgetToken(logging.Filter):
+    """Widget apps such as KWGT load a plain URL, so the token is part of it. The access log would
+    keep it for anyone who reads the log."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple):
+            record.args = tuple(
+                _WIDGET_TOKEN_IN_URL.sub(r"\1***", arg) if isinstance(arg, str) else arg
+                for arg in record.args
+            )
+        return True
+
+
+_hide_widget_token = _HideWidgetToken()
 
 
 class FetchSyncRequest(BaseModel):
@@ -186,6 +204,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings or load_settings()
     if cfg.myarc_email and not cfg.myarc_owner_emails and not cfg.allow_dev_auth:
         logger.warning("MYARC_OWNER_EMAILS is not set, so nobody can start a myarc.ca sync.")
+    logging.getLogger("uvicorn.access").addFilter(_hide_widget_token)
     db = Database(cfg.db_path)
     auth = AuthManager(cfg, db)
 
@@ -218,19 +237,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def current_myarc_owner(request: Request) -> dict[str, Any]:
         return auth.require_myarc_owner(request)
 
-    def _resolve_widget_owner_user() -> dict[str, Any] | None:
-        candidate_emails: list[str] = []
-        candidate_emails.extend(sorted(cfg.myarc_owner_emails))
-        candidate_emails.extend(sorted(cfg.allowed_google_emails))
-        if cfg.allow_dev_auth and cfg.dev_auth_email:
-            candidate_emails.append(cfg.dev_auth_email)
-        for email in candidate_emails:
-            found = db.get_user_by_email(email)
-            if found:
-                return found
-        with db.connection() as conn:
-            row = conn.execute("SELECT * FROM users ORDER BY id ASC LIMIT 1").fetchone()
-            return dict(row) if row else None
+    def widget_owner() -> dict[str, Any] | None:
+        """The account that WIDGET_TOKEN opens: the owner's, never someone else's."""
+        if cfg.myarc_owner_emails:
+            emails = sorted(cfg.myarc_owner_emails)
+        elif cfg.allow_dev_auth:
+            emails = [cfg.dev_auth_email]
+        elif len(cfg.allowed_google_emails) == 1:
+            emails = list(cfg.allowed_google_emails)
+        else:
+            emails = []
+        accounts = map(db.get_user_by_email, emails)
+        return next((account for account in accounts if account), None)
 
     def current_widget_user(request: Request) -> dict[str, Any]:
         # 1. Accept signed-in session cookie if present
@@ -259,11 +277,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 detail="Invalid or missing widget token.",
             )
 
-        owner = _resolve_widget_owner_user()
+        owner = widget_owner()
         if not owner:
             raise HTTPException(
                 status_code=404,
-                detail="No portal user found yet. Sign in once to initialize your account.",
+                detail="The owner has no account yet. Set MYARC_OWNER_EMAILS and sign in once.",
             )
         return owner
 

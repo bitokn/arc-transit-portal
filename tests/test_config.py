@@ -22,7 +22,8 @@ FRIEND = "friend@example.com"
 @pytest.fixture
 def env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     """Sets environment variables on a clean slate, ignoring any real .env file."""
-    for name in ("APP_SECRET_KEY", "BASE_URL", "ALLOW_DEV_AUTH", "MYARC_OWNER_EMAILS"):
+    names = ("APP_SECRET_KEY", "BASE_URL", "ALLOW_DEV_AUTH", "MYARC_OWNER_EMAILS", "WIDGET_TOKEN")
+    for name in names:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
 
@@ -43,6 +44,11 @@ def test_public_portal_needs_a_private_secret(env, secret: str):
 def test_public_portal_refuses_dev_sign_in(env):
     with pytest.raises(ConfigError, match="ALLOW_DEV_AUTH"):
         env(BASE_URL=PUBLIC, APP_SECRET_KEY=GOOD_SECRET, ALLOW_DEV_AUTH="true")
+
+
+def test_public_portal_refuses_a_widget_token_that_can_be_guessed(env):
+    with pytest.raises(ConfigError, match="WIDGET_TOKEN"):
+        env(BASE_URL=PUBLIC, APP_SECRET_KEY=GOOD_SECRET, WIDGET_TOKEN="transit")
 
 
 def test_safe_public_config_loads(env):
