@@ -400,14 +400,12 @@ def generate_synthetic_sample_csv() -> str:
 def verify_sample_dataset(csv_text: str, patterns: list[RoutePattern]) -> None:
     """Asserts that the generated synthetic CSV exercises confirmed routes and all 4 correction types."""
     from app.analyzer import HistoricalAnalyzer
-    from app.sync_service import parse_arc_csv_stateless
+    from app.arc_client import parse_arc_csv_bytes
+    from app.sync_service import classify_paired_tap, pair_taps
 
-    res = parse_arc_csv_stateless(
-        csv_text.encode("utf-8"),
-        patterns,
-        source_name="sample_arc_export.csv",
-    )
-    rides = res["rides"]
+    paired, _ = pair_taps(parse_arc_csv_bytes(csv_text.encode("utf-8")))
+    no_history = HistoricalAnalyzer([])
+    rides = [classify_paired_tap(p, patterns, no_history, source="sample") for p in paired]
     confirmed = [r for r in rides if r["status"] == "confirmed"]
     disambig = [r for r in rides if r["status"] == "needs_disambiguation"]
     incomplete = [r for r in rides if r["status"] == "incomplete"]

@@ -6,7 +6,7 @@
 export const BAD_STOP_NAMES = new Set(["", "unknown", "rsfs default location"]);
 const BAY_RE = /\s+Bay\s+(\w+)$/i;
 
-// Co-located Edmonton Transit Centres <-> LRT Stations (from app/infer.py)
+// Co-located Edmonton Transit Centres <-> LRT Stations
 export const TC_TO_LRT_STATION = {
   "southgate transit centre": "southgate station",
   "century park transit centre": "century park station",
@@ -209,7 +209,7 @@ export function inferMissingTapFromPatterns(
   const busPatterns = patterns.filter((p) => !p.isLrt);
   const normEntry = normalizeStopName(entryTap.location);
 
-  // 1. LRT transfer inference (exact port of app/infer.py:_infer_lrt_missing)
+  // 1. LRT transfer inference
   if (entryTap.isLrt) {
     const xferTap =
       missingTap && missingTap.location && !isSuspiciousStop(missingTap.location)

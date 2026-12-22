@@ -91,23 +91,14 @@ def ensure_feed(
     refresh: bool = False,
     today: dt.date | None = None,
     feed_url: str = FEED_URL,
-    allow_download: bool = True,
 ) -> Path:
-    """Returns path to a usable GTFS.zip, downloading if missing/stale or refresh=True.
-
-    With allow_download=False it only ever uses the cached copy, however old.
-    """
+    """Returns path to a usable GTFS.zip, downloading if missing/stale or refresh=True."""
     cache_dir.mkdir(parents=True, exist_ok=True)
     zip_path = cache_dir / "GTFS.zip"
     check_date = today or dt.date.today()
 
     if not refresh and not is_feed_stale(zip_path, check_date):
         return zip_path
-
-    if not allow_download:
-        if zip_path.exists():
-            return zip_path
-        raise GTFSError("The ETS timetable has not been downloaded on this server yet.")
 
     logger.info("Downloading ETS GTFS feed from %s", feed_url)
     tmp_path = cache_dir / "GTFS.zip.part"
@@ -239,17 +230,10 @@ def load_all_patterns(
     refresh: bool = False,
     today: dt.date | None = None,
     feed_url: str = FEED_URL,
-    allow_download: bool = True,
 ) -> tuple[list[RoutePattern], dict]:
     """Loads cached bus patterns (rebuilding if GTFS feed version changed) + hardcoded LRT lines."""
     with _cache_lock(cache_dir):
-        data = _load_pattern_data(
-            cache_dir,
-            refresh=refresh,
-            today=today,
-            feed_url=feed_url,
-            allow_download=allow_download,
-        )
+        data = _load_pattern_data(cache_dir, refresh=refresh, today=today, feed_url=feed_url)
     patterns = [
         RoutePattern.create(t["route"], t["dir"], t["stops"], is_lrt=False)
         for t in data.get("trips", [])
@@ -259,20 +243,9 @@ def load_all_patterns(
 
 
 def _load_pattern_data(
-    cache_dir: Path,
-    *,
-    refresh: bool,
-    today: dt.date | None,
-    feed_url: str,
-    allow_download: bool,
+    cache_dir: Path, *, refresh: bool, today: dt.date | None, feed_url: str
 ) -> dict:
-    zip_path = ensure_feed(
-        cache_dir,
-        refresh=refresh,
-        today=today,
-        feed_url=feed_url,
-        allow_download=allow_download,
-    )
+    zip_path = ensure_feed(cache_dir, refresh=refresh, today=today, feed_url=feed_url)
     info = read_feed_info(zip_path)
     version = info.get("feed_version", "")
     patterns_path = cache_dir / "bus_patterns.json"

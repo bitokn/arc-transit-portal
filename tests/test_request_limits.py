@@ -27,7 +27,7 @@ from tests.helpers import (
     tap,
 )
 
-UPLOAD_PATHS = ["/api/sync/upload", "/api/import/legacy", "/api/public/parse"]
+UPLOAD_PATHS = ["/api/sync/upload", "/api/import/legacy"]
 FORM_HEAD = b'--BB\r\nContent-Disposition: form-data; name="file"; filename="a.csv"\r\n\r\n'
 FORM_TYPE = "multipart/form-data; boundary=BB"
 ONE_RIDE = (tap("08:58 AM", "exit", STOP_B), tap("08:45 AM", "entry", STOP_A))
@@ -78,8 +78,8 @@ def test_streamed_upload_stops_at_the_limit(tmp_path: Path, path: str):
 
 def test_large_json_is_refused(tmp_path: Path):
     client = TestClient(create_app(make_settings(tmp_path)))
-    body = {"year": 2030, "month": 1, "rides": [{"note": "a" * (2 * MEGABYTE)}]}
-    assert client.post("/api/public/render-png", json=body).status_code == 413
+    body = {"date_from": "a" * (2 * MEGABYTE)}
+    assert client.post("/api/sync/fetch", json=body).status_code == 413
 
 
 def test_upload_just_under_the_limit_is_accepted(tmp_path: Path):

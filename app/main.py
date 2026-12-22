@@ -8,11 +8,6 @@ import io
 import logging
 import re
 import secrets
-import threading
-import time
-from collections import defaultdict
-from collections.abc import Iterator
-from contextlib import contextmanager
 from html import escape
 from pathlib import Path
 from typing import Any, Literal
@@ -20,13 +15,11 @@ from typing import Any, Literal
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
-from app.arc_client import ArcFormatError
 from app.auth import AuthManager
 from app.calendar_render import (
     build_month_calendar_payload,
-    build_month_calendar_payload_from_rides,
     render_calendar_png,
 )
 from app.config import Settings, load_settings
@@ -51,7 +44,6 @@ from app.sync_service import (
     compute_default_fetch_range,
     format_ride_line,
     ingest_arc_csv,
-    parse_arc_csv_stateless,
     refresh_queue_analysis,
     run_arc_fetch_sync,
 )
@@ -59,14 +51,6 @@ from app.widget import build_widget_payload, render_widget_calendar_strip_png
 
 logger = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).parent / "static"
-
-PUBLIC_MAX_UPLOAD_BYTES = MAX_UPLOAD_BYTES
-PUBLIC_RATE_LIMIT_REQUESTS = 30
-PUBLIC_RATE_LIMIT_WINDOW_SECONDS = 60.0
-PUBLIC_MAX_PNG_RIDES = 500
-PUBLIC_MAX_PNG_ROUTES = 60  # each one adds a legend row, so this bounds the image height
-PUBLIC_MAX_JOBS = 2
-PUBLIC_MAX_TRACKED_CLIENTS = 5000
 
 _WIDGET_TOKEN_IN_URL = re.compile(r"([?&]token=)[^&\s]+")
 
@@ -120,21 +104,6 @@ class RidePatchRequest(BaseModel):
 
 class DeleteRideRequest(BaseModel):
     note: str = ""
-
-
-class PublicRide(BaseModel):
-    """The ride fields the calendar image uses. Anything else a client sends is ignored."""
-
-    start_time: str = Field(max_length=40)
-    route: str | None = Field(None, max_length=80)
-    direction: str | None = Field(None, max_length=80)
-    status: str | None = Field(None, max_length=40)
-
-
-class PublicRenderPngRequest(BaseModel):
-    year: int = Field(..., ge=2000, le=2100)
-    month: int = Field(..., ge=1, le=12)
-    rides: list[PublicRide] = Field(default_factory=list, max_length=PUBLIC_MAX_PNG_RIDES)
 
 
 def _message_page(
@@ -213,7 +182,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         description="Private Edmonton Arc Card & ETS GTFS trip reconstruction portal",
         version="1.0.0",
     )
-    upload_paths = ("/api/public/parse", "/api/sync/upload", "/api/import/legacy")
+    upload_paths = ("/api/sync/upload", "/api/import/legacy")
     app.add_middleware(
         BodyLimitMiddleware,
         default=MAX_OTHER_BODY_BYTES,
@@ -285,52 +254,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         return owner
 
-    # Simple per-IP sliding-window rate limiter for unauthenticated /api/public/* endpoints
-    public_rate_hits: dict[tuple[str, str], list[float]] = defaultdict(list)
-
-    def enforce_public_rate_limit(
-        request: Request,
-        *,
-        bucket: str = "default",
-        limit: int = PUBLIC_RATE_LIMIT_REQUESTS,
-    ) -> None:
-        # uvicorn --proxy-headers already resolved the real client. Reading X-Forwarded-For here
-        # would trust whatever the visitor typed into it.
-        client_ip = request.client.host if request.client else "unknown"
-        now = time.monotonic()
-        cutoff = now - PUBLIC_RATE_LIMIT_WINDOW_SECONDS
-        key = (bucket, client_ip)
-        recent = [t for t in public_rate_hits[key] if t > cutoff]
-        if len(recent) >= limit:
-            public_rate_hits[key] = recent
-            raise HTTPException(
-                status_code=429,
-                detail="Too many requests. Please wait a minute and try again.",
-            )
-        recent.append(now)
-        public_rate_hits[key] = recent
-        if len(public_rate_hits) > PUBLIC_MAX_TRACKED_CLIENTS:
-            for old_key in [k for k, hits in public_rate_hits.items() if hits[-1] <= cutoff]:
-                del public_rate_hits[old_key]
-
-    public_jobs = threading.BoundedSemaphore(PUBLIC_MAX_JOBS)
-
-    @contextmanager
-    def public_job() -> Iterator[None]:
-        """Limits how much memory and CPU visitors can use at once. Extra requests get a 503."""
-        if not public_jobs.acquire(blocking=False):
-            raise HTTPException(
-                status_code=503,
-                detail="The converter is busy. Please try again in a few seconds.",
-                headers={"Retry-After": "5"},
-            )
-        try:
-            yield
-        finally:
-            public_jobs.release()
-
-    # --- Health, Root & Public Zero-Login Converter ---
-
     @app.get("/health")
     def health() -> dict[str, str]:
         return {"status": "ok"}
@@ -339,11 +262,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def index() -> HTMLResponse:
         index_path = STATIC_DIR / "index.html"
         return HTMLResponse(index_path.read_text(encoding="utf-8"))
-
-    @app.get("/try", response_class=HTMLResponse)
-    def public_try() -> HTMLResponse:
-        try_path = STATIC_DIR / "try.html"
-        return HTMLResponse(try_path.read_text(encoding="utf-8"))
 
     @app.get("/widget", response_class=HTMLResponse)
     def widget_page() -> HTMLResponse:
@@ -383,70 +301,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "Content-Disposition": f'inline; filename="widget_calendar_{days}d.png"',
                 "Cache-Control": "no-store",
             },
-        )
-
-    # Upload endpoints are plain functions on purpose: FastAPI runs them in a worker thread, so a
-    # long import cannot freeze the server for everyone else.
-    @app.post("/api/public/parse")
-    def api_public_parse(
-        request: Request,
-        file: UploadFile = File(...),
-        auto_pick_first: bool = Form(False),
-        infer_missing_taps: bool = Form(False),
-    ) -> dict[str, Any]:
-        """Stateless Arc CSV parser & ETS route matcher — no login, no DB writes."""
-        enforce_public_rate_limit(
-            request,
-            bucket="infer" if infer_missing_taps else "default",
-            limit=6 if infer_missing_taps else PUBLIC_RATE_LIMIT_REQUESTS,
-        )
-        content = read_upload(file)
-        with public_job():
-            try:
-                # Visitors must never start the 22 MB feed download; the owner's syncs refresh it.
-                patterns, _ = load_all_patterns(
-                    cfg.gtfs_cache_dir, today=cfg.today_local(), allow_download=False
-                )
-                return parse_arc_csv_stateless(
-                    content,
-                    patterns,
-                    source_name=file.filename or "uploaded_arc.csv",
-                    auto_pick_first=auto_pick_first,
-                    infer_missing_taps=infer_missing_taps,
-                    gtfs_zip_path=(
-                        cfg.gtfs_cache_dir / "GTFS.zip" if infer_missing_taps else None
-                    ),
-                )
-            except GTFSError as exc:
-                raise HTTPException(status_code=503, detail=str(exc)) from exc
-            except csv.Error as exc:
-                raise HTTPException(
-                    status_code=400, detail="This file is not a readable CSV export."
-                ) from exc
-            except ArcFormatError as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    @app.post("/api/public/render-png")
-    def api_public_render_png(
-        request: Request,
-        body: PublicRenderPngRequest,
-    ) -> Response:
-        """Stateless Matplotlib-style PNG calendar renderer for the public /try tool."""
-        enforce_public_rate_limit(request)
-        if len({(r.route, r.direction) for r in body.rides}) > PUBLIC_MAX_PNG_ROUTES:
-            raise HTTPException(
-                status_code=400, detail=f"Too many routes (maximum {PUBLIC_MAX_PNG_ROUTES})."
-            )
-        with public_job():
-            payload = build_month_calendar_payload_from_rides(
-                [r.model_dump() for r in body.rides], body.year, body.month
-            )
-            png_bytes = render_calendar_png(payload)
-        filename = f"{body.year:04d}_{body.month:02d}.png"
-        return Response(
-            content=png_bytes,
-            media_type="image/png",
-            headers={"Content-Disposition": f'inline; filename="{filename}"'},
         )
 
     # --- Auth ---
@@ -503,11 +357,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except HTTPException as exc:
             if exc.status_code == 403:
                 return _message_page(
-                    "Access Restricted",
-                    str(exc.detail),
-                    ("/try", "Convert your own Arc CSV without signing in"),
-                    ("/", "Back"),
-                    status_code=403,
+                    "Access Restricted", str(exc.detail), ("/", "Back"), status_code=403
                 )
             raise
 
@@ -584,6 +434,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"run": run}
 
+    # Upload endpoints are plain functions on purpose: FastAPI runs them in a worker thread, so a
+    # long import cannot freeze the server for everyone else.
     @app.post("/api/sync/upload")
     def api_sync_upload(
         file: UploadFile = File(...),
