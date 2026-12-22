@@ -2,7 +2,7 @@
   "patterns": [
     {"route": "5", "dir": "Coliseum", "stops": ["124 Street & 109A Avenue", "107 Street & Jasper Avenue", "University Transit Centre Bay B"]},
     {"route": "7", "dir": "West Edm Mall", "stops": ["107 Avenue & 124 Street", "107 Avenue & 142 Street", "West Edmonton Mall Transit Centre"]},
-    {"route": "901", "dir": "West Edm Mall", "stops": ["107 Avenue & 124 Street", "107 Avenue & 142 Street", "West Edmonton Mall Transit Centre"]},
+    {"route": "901", "dir": "West Edm Mall", "stops": ["107 Avenue & 124 Street", "107 Avenue & 142 Street", "West Edmonton Mall Transit Centre", "Lewis Farms Transit Centre"]},
     {"route": "51", "dir": "University", "stops": ["Loop Hub Stop", "Loop Mid Stop", "Loop Hub Stop", "University Transit Centre Bay D"]}
   ],
   "stop_names": [
@@ -109,7 +109,6 @@
     },
     {
       "name": "an export sorted oldest first gives the same rides",
-      "known_gap": {"python": "pairs taps in file order"},
       "steps": [
         {"import": [
           "Jan-15-2030,08:45 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,",
@@ -125,7 +124,6 @@
     },
     {
       "name": "a page that is not an Arc export is an error",
-      "known_gap": {"python": "reports success with no rides"},
       "steps": [
         {"import": [
           "<p>Please log in</p>"
@@ -135,12 +133,32 @@
     },
     {
       "name": "rows with unreadable dates are an error, not an empty export",
-      "known_gap": {"python": "drops the rows and reports success", "js": "drops the rows and reports success"},
       "steps": [
         {"import": [
           "2030-01-15,08:58,Usage,Pass Use On Exit,X,ETS,ETS Local,Pass,,",
           "2030-01-15,08:45,Usage,Pass Use On Entry,Y,ETS,ETS Local,Pass,,"
         ], "result": "error"}
+      ],
+      "rides": []
+    },
+    {
+      "name": "one unreadable date refuses the whole export",
+      "steps": [
+        {"import": [
+          "Jan-15-2030,08:58 AM,Usage,Pass Use On Exit,107 Street & Jasper Avenue,ETS,ETS Local,Pass,,",
+          "Jan-15-2030,08:45 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,",
+          "2030-01-14,08:58,Usage,Pass Use On Exit,X,ETS,ETS Local,Pass,,"
+        ], "result": "error"}
+      ],
+      "rides": []
+    },
+    {
+      "name": "a missing column refuses the export",
+      "steps": [
+        {"import": [
+          "Jan-15-2030,08:58 AM,Pass Use On Exit,ETS Local",
+          "Jan-15-2030,08:45 AM,Pass Use On Entry,ETS Local"
+        ], "header": "Date,Time,Description,Service Type", "result": "error"}
       ],
       "rides": []
     },
@@ -201,6 +219,37 @@
           "Jan-15-2030,09:20 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
           "Jan-15-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,"
         ]}
+      ],
+      "rides": [
+        {"raw_entry_time": "2030-01-14T09:05:00", "route": "901", "status": "confirmed"},
+        {"raw_entry_time": "2030-01-15T09:05:00", "status": "needs_disambiguation", "candidates": ["901 (West Edm Mall)", "7 (West Edm Mall)"]}
+      ]
+    },
+    {
+      "name": "other rides in the same import rank the shared corridor",
+      "steps": [
+        {"import": [
+          "Jan-15-2030,09:20 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-15-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,",
+          "Jan-14-2030,09:40 AM,Usage,Pass Use On Exit,Lewis Farms Transit Centre,ETS,ETS Local,Pass,,",
+          "Jan-14-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,"
+        ]}
+      ],
+      "rides": [
+        {"raw_entry_time": "2030-01-14T09:05:00", "route": "901", "status": "confirmed"},
+        {"raw_entry_time": "2030-01-15T09:05:00", "status": "needs_disambiguation", "candidates": ["901 (West Edm Mall)", "7 (West Edm Mall)"]}
+      ]
+    },
+    {
+      "name": "choosing a route ranks the rides that still wait",
+      "steps": [
+        {"import": [
+          "Jan-15-2030,09:20 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-15-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,",
+          "Jan-14-2030,09:20 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-14-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,"
+        ]},
+        {"choose": "2030-01-14T09:05:00", "route": "901", "direction": "West Edm Mall"}
       ],
       "rides": [
         {"raw_entry_time": "2030-01-14T09:05:00", "route": "901", "status": "confirmed"},
@@ -293,11 +342,22 @@
     },
     {
       "name": "an LRT tap never matches a bus route",
-      "known_gap": {"python": "falls back to bus routes", "js": "falls back to bus routes"},
       "steps": [
         {"import": [
           "Jan-15-2030,08:58 AM,Usage,Pass Use On Exit,107 Street & Jasper Avenue,ETS,ETS LRT,Pass,,",
           "Jan-15-2030,08:45 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS LRT,Pass,,"
+        ]}
+      ],
+      "rides": [
+        {"raw_entry_time": "2030-01-15T08:45:00", "status": "needs_review", "review_reason": "no_matching_route", "route": null}
+      ]
+    },
+    {
+      "name": "a bus tap never matches an LRT line",
+      "steps": [
+        {"import": [
+          "Jan-15-2030,08:58 AM,Usage,Pass Use On Exit,Churchill Station,ETS,ETS Local,Pass,,",
+          "Jan-15-2030,08:45 AM,Usage,Pass Use On Entry,University Station,ETS,ETS Local,Pass,,"
         ]}
       ],
       "rides": [
@@ -446,7 +506,6 @@
     },
     {
       "name": "a suggestion can come from the same import",
-      "known_gap": {"python": "suggests only from rides saved by earlier imports"},
       "steps": [
         {"import": [
           "Jan-15-2030,09:30 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,",
@@ -901,7 +960,6 @@
     },
     {
       "name": "a shifted export is blocked even when only one ride overlaps",
-      "known_gap": {"python": "blocks only when two rides are shifted", "js": "blocks only when two rides are shifted"},
       "steps": [
         {"import": [
           "Jan-15-2030,08:58 AM,Usage,Pass Use On Exit,107 Street & Jasper Avenue,ETS,ETS Local,Pass,,",
@@ -914,6 +972,21 @@
       ],
       "rides": [
         {"raw_entry_time": "2030-01-15T08:45:00", "entry_stop": "124 Street & 109A Avenue", "exit_stop": "107 Street & Jasper Avenue", "start_time": "2030-01-15T08:45:00", "end_time": "2030-01-15T08:58:00", "duration_seconds": 780, "route": "5", "direction": "Coliseum", "status": "confirmed", "review_reason": null}
+      ]
+    },
+    {
+      "name": "a shifted export is blocked when the saved ride was still in progress",
+      "steps": [
+        {"import": [
+          "Jan-15-2030,08:45 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,"
+        ]},
+        {"import": [
+          "Jan-15-2030,09:58 AM,Usage,Pass Use On Exit,107 Street & Jasper Avenue,ETS,ETS Local,Pass,,",
+          "Jan-15-2030,09:45 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,"
+        ], "result": "warning"}
+      ],
+      "rides": [
+        {"raw_entry_time": "2030-01-15T08:45:00", "status": "incomplete", "exit_stop": null}
       ]
     },
     {

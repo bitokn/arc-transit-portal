@@ -5,7 +5,6 @@ from __future__ import annotations
 import csv
 import datetime as dt
 import io
-import logging
 import os
 import re
 from dataclasses import dataclass
@@ -13,8 +12,6 @@ from urllib.parse import urljoin
 
 import requests
 from bs4 import BeautifulSoup
-
-logger = logging.getLogger(__name__)
 
 BASE_URL = "https://www.myarc.ca"
 LOGIN_URL = f"{BASE_URL}/customer-login/"
@@ -28,6 +25,8 @@ DATE_TO_FIELD = "ctl00$MainContent$input_date_to"
 EXPORT_BUTTON = "ctl00$MainContent$input_export"
 EXPORT_LINK = "ctl00$MainContent$export_link"
 
+REQUIRED_COLUMNS = {"Date", "Time", "Description", "Location"}
+
 
 class ArcFetchError(Exception):
     """Generic myarc.ca scraping/network/format error."""
@@ -35,6 +34,10 @@ class ArcFetchError(Exception):
 
 class ArcAuthError(ArcFetchError):
     """Raised when myarc.ca explicitly rejects credentials."""
+
+
+class ArcFormatError(ValueError):
+    """The file is not a readable Arc export. The message is written for the user."""
 
 
 @dataclass(frozen=True)
@@ -203,11 +206,19 @@ def fetch_arc_export(
 
 
 def parse_arc_csv_bytes(content: bytes) -> list[RawTap]:
-    """Parses raw Arc CSV bytes into RawTap entries (preserving Arc's newest-first order)."""
+    """Parses raw Arc CSV bytes into RawTap entries, newest first as Arc writes them.
+
+    Raises ArcFormatError if a tap's date cannot be read. Leaving that tap out would pair the taps
+    around it wrongly. A tap without any date or time is skipped.
+    """
     text = content.decode("utf-8-sig", errors="replace")
     reader = csv.DictReader(io.StringIO(text))
-    if reader.fieldnames:
-        reader.fieldnames = [name.strip() for name in reader.fieldnames]
+    reader.fieldnames = [name.strip() for name in reader.fieldnames or []]
+    if not REQUIRED_COLUMNS.issubset(reader.fieldnames):
+        raise ArcFormatError(
+            "This is not an Arc transaction export: "
+            "it needs the columns Date, Time, Description and Location."
+        )
 
     taps: list[RawTap] = []
     for row in reader:
@@ -232,8 +243,10 @@ def parse_arc_csv_bytes(content: bytes) -> list[RawTap]:
         try:
             timestamp = dt.datetime.strptime(f"{date_str} {time_str}", "%b-%d-%Y %I:%M %p")
         except ValueError as exc:
-            logger.warning("Skipping Arc row with unparseable timestamp '%s %s': %s", date_str, time_str, exc)
-            continue
+            raise ArcFormatError(
+                f'Line {reader.line_num}: cannot read the date "{date_str} {time_str}". Import the '
+                "file as myarc.ca gave it: saving it from a spreadsheet can change the dates."
+            ) from exc
 
         location = (row.get("Location") or "").strip()
         agency = (row.get("Agency") or "").strip()
@@ -248,4 +261,6 @@ def parse_arc_csv_bytes(content: bytes) -> list[RawTap]:
                 agency=agency,
             )
         )
+    if len(taps) >= 2 and taps[0].timestamp < taps[-1].timestamp:
+        taps.reverse()  # someone sorted the file oldest first
     return taps

@@ -18,15 +18,6 @@ SUITE = json.loads(
 )
 
 
-def _cases() -> list[Any]:
-    params = []
-    for case in SUITE["cases"]:
-        gap = case.get("known_gap", {}).get("python")
-        marks = [pytest.mark.xfail(strict=True, reason=f"known gap {gap}")] if gap else []
-        params.append(pytest.param(case, id=case["name"], marks=marks))
-    return params
-
-
 class Server:
     """Performs the steps of a case through the HTTP API, as the web page does."""
 
@@ -75,7 +66,7 @@ def _seen(ride: dict[str, Any], expected: dict[str, Any]) -> dict[str, Any]:
     return {key: ({"candidates": names} | ride)[key] for key in expected}
 
 
-@pytest.mark.parametrize("case", _cases())
+@pytest.mark.parametrize("case", SUITE["cases"], ids=lambda case: case["name"])
 def test_case(case: dict[str, Any], tmp_path: Path):
     server = Server(tmp_path)
     for step in case["steps"]:

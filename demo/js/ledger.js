@@ -58,7 +58,9 @@ export function formatRideLine(ride) {
 
 /**
  * Detects myarc.ca's ±1 hour timezone export bug before writing shifted duplicates.
- * Returns +60 or -60 (minutes) if >= 2 incoming rides match existing rides shifted by ±60m and 0 exact matches.
+ * Returns +60 or -60 (minutes) if a saved ride comes back exactly an hour off and none comes back at
+ * its own time. Exports cover whole days, so when you really make the same trip again an hour later,
+ * the first one is in the export too.
  */
 export function detectTimeShift(paired, existingRides) {
   if (!paired.length || !existingRides.length) return null;
@@ -84,7 +86,8 @@ export function detectTimeShift(paired, existingRides) {
     const ex = p.exit ? normalizeStopName(p.exit.location) : "";
     const tSec = p.entry.epochSec;
     for (const e of existingIndex) {
-      if (en === e.en && ex === e.ex) {
+      // Without an exit you were still riding, so compare only where you got on.
+      if (en === e.en && (ex === e.ex || !ex || !e.ex)) {
         const deltaMin = Math.round((tSec - e.epochSec) / 60);
         if (deltaMin === 0) exactHits++;
         else if (deltaMin === 60) shiftPlus60++;
@@ -93,9 +96,8 @@ export function detectTimeShift(paired, existingRides) {
     }
   }
 
-  if (exactHits === 0 && shiftPlus60 >= 2) return 60;
-  if (exactHits === 0 && shiftMinus60 >= 2) return -60;
-  return null;
+  if (exactHits || !(shiftPlus60 || shiftMinus60)) return null;
+  return shiftPlus60 >= shiftMinus60 ? 60 : -60;
 }
 
 export function classifyPairedTap(

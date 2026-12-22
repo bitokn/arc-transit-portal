@@ -22,6 +22,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Stre
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from app.arc_client import ArcFormatError
 from app.auth import AuthManager
 from app.calendar_render import (
     build_month_calendar_payload,
@@ -51,6 +52,7 @@ from app.sync_service import (
     format_ride_line,
     ingest_arc_csv,
     parse_arc_csv_stateless,
+    refresh_queue_analysis,
     run_arc_fetch_sync,
 )
 from app.widget import build_widget_payload, render_widget_calendar_strip_png
@@ -403,6 +405,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise HTTPException(
                     status_code=400, detail="This file is not a readable CSV export."
                 ) from exc
+            except ArcFormatError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/public/render-png")
     def api_public_render_png(
@@ -640,6 +644,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         if not updated:
             raise HTTPException(status_code=404, detail="Ride not found.")
+        refresh_queue_analysis(db, user["id"])
         return {"ride": updated}
 
     @app.post("/api/rides/{ride_id}/apply-suggestion")
@@ -666,6 +671,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "status": "confirmed",
             },
         )
+        refresh_queue_analysis(db, user["id"])
         return {"ride": updated}
 
     @app.patch("/api/rides/{ride_id}")
@@ -680,6 +686,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         updated = db.update_ride(user["id"], ride_id, changes)
         if not updated:
             raise HTTPException(status_code=404, detail="Ride not found.")
+        refresh_queue_analysis(db, user["id"])
         return {"ride": updated}
 
     @app.delete("/api/rides/{ride_id}")
@@ -691,6 +698,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         updated = db.soft_delete_ride(user["id"], ride_id, note=note)
         if not updated:
             raise HTTPException(status_code=404, detail="Ride not found.")
+        refresh_queue_analysis(db, user["id"])
         return {"ride": updated}
 
     @app.post("/api/rides/{ride_id}/restore")
@@ -701,6 +709,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         restored = db.restore_ride(user["id"], ride_id)
         if not restored:
             raise HTTPException(status_code=404, detail="Ride not found.")
+        refresh_queue_analysis(db, user["id"])
         return {"ride": restored}
 
     # --- Calendar & Exports ---
@@ -800,6 +809,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 stats = import_corrections_csv(db, user["id"], content)
             else:
                 stats = import_legacy_month_csv(db, user["id"], content)
+            refresh_queue_analysis(db, user["id"])
 
             summary = (
                 f"Legacy import ({file.filename}): {stats.imported} imported, "

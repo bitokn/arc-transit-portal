@@ -85,8 +85,9 @@ def detect_time_shift(
 ) -> int | None:
     """Detects myarc.ca's ±1 hour timezone export bug before writing shifted duplicates.
 
-    Returns +60 or -60 (minutes) if >= 2 incoming rides match existing rides with the
-    same normalized entry & exit stops shifted by exactly ±60 minutes (and 0 exact matches).
+    Returns +60 or -60 (minutes) if a saved ride comes back exactly an hour off and none comes back
+    at its own time. Exports cover whole days, so when you really make the same trip again an hour
+    later, the first one is in the export too.
     """
     if not paired or not existing_rides:
         return None
@@ -116,7 +117,7 @@ def detect_time_shift(
         ex = normalize_stop_name(p.exit.location) if p.exit else ""
         t = p.entry.timestamp
         for e_en, e_ex, e_t in existing_index:
-            if en == e_en and ex == e_ex:
+            if en == e_en and (ex == e_ex or not ex or not e_ex):  # no exit: still riding
                 delta_min = int(round((t - e_t).total_seconds() / 60.0))
                 if delta_min == 0:
                     exact_hits += 1
@@ -125,11 +126,35 @@ def detect_time_shift(
                 elif delta_min == -60:
                     shift_minus_60 += 1
 
-    if exact_hits == 0 and shift_plus_60 >= 2:
-        return 60
-    if exact_hits == 0 and shift_minus_60 >= 2:
-        return -60
-    return None
+    if exact_hits or not (shift_plus_60 or shift_minus_60):
+        return None
+    return 60 if shift_plus_60 >= shift_minus_60 else -60
+
+
+def refresh_queue_analysis(db: Database, user_id: int) -> None:
+    """Brings the route rankings and suggested exits of waiting rides up to date with the rides
+    confirmed so far. Call after every change to rides."""
+    with db.batch():  # holds the write lock, so a choice made meanwhile is not overwritten
+        rides = db.list_rides(user_id)
+        analyzer = HistoricalAnalyzer(rides)
+        for ride in rides:
+            if ride["is_manually_edited"]:
+                continue
+            fresh = ride
+            if ride["status"] == "incomplete":
+                start = dt.datetime.fromisoformat(ride["start_time"])
+                fresh = ride | {"suggested_exit": analyzer.suggest_exit(ride["entry_stop"], start)}
+            elif ride["status"] == "needs_disambiguation":
+                start = dt.datetime.fromisoformat(ride["start_time"])
+                ranked = analyzer.rank_candidates(
+                    ride["entry_stop"],
+                    ride["exit_stop"],
+                    start,
+                    [(choice["route"], choice["direction"]) for choice in ride["candidate_routes"]],
+                )
+                fresh = ride | {"candidate_routes": ranked}
+            if fresh != ride:
+                db.save_ride(fresh)
 
 
 def compute_default_fetch_range(
@@ -316,6 +341,7 @@ def ingest_arc_csv(
                     disambiguate_count += 1
                 elif saved["status"] in {"needs_review", "incomplete"}:
                     review_count += 1
+            refresh_queue_analysis(db, user_id)
 
         headline = (
             f"Summary: {added} new, {upgraded} upgraded, {skipped} already recorded"

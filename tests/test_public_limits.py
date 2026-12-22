@@ -59,7 +59,8 @@ def test_malformed_rides_are_a_client_error(tmp_path: Path, bad: dict):
 
 def test_unreadable_csv_is_a_client_error(tmp_path: Path):
     row = "Jan-15-2030,09:20 AM,Usage," + "x" * 140_000 + ",a,b,c,d,,\n"
-    assert _parse(_client(tmp_path), (ARC_HEADER + row).encode()).status_code == 400
+    for body in ((ARC_HEADER + row).encode(), b"<html></html>"):
+        assert _parse(_client(tmp_path), body).status_code == 400
 
 
 def test_visitors_never_start_a_feed_download(tmp_path: Path):

@@ -145,8 +145,8 @@ def find_matching_routes(
 ) -> list[tuple[str, str]]:
     """Returns deduplicated (route, direction) candidates matching entry -> exit.
 
-    When is_lrt is known from Arc's Service Type (ETS LRT vs ETS Local), restricts
-    search to that mode first, falling back to all modes only if nothing matches.
+    When is_lrt is known from Arc's Service Type (ETS LRT vs ETS Local), only that mode can match:
+    a bus route that happens to link two stations is not what an LRT rider took.
     """
     if is_suspicious_stop(entry_stop) or is_suspicious_stop(exit_stop):
         return []
@@ -156,24 +156,11 @@ def find_matching_routes(
     if norm_entry == norm_exit:
         return []
 
-    def _search(subset: list[RoutePattern]) -> list[tuple[str, str]]:
-        seen: set[tuple[str, str]] = set()
-        matches: list[tuple[str, str]] = []
-        for pattern in subset:
-            key = (pattern.route, pattern.direction)
-            if key in seen:
-                continue
-            if pattern.connects(norm_entry, norm_exit):
-                seen.add(key)
-                matches.append(key)
-        return matches
-
-    if is_lrt is not None:
-        preferred = [p for p in patterns if p.is_lrt == is_lrt]
-        mode_matches = _search(preferred)
-        if mode_matches:
-            return mode_matches
-        other = [p for p in patterns if p.is_lrt != is_lrt]
-        return _search(other)
-
-    return _search(patterns)
+    matches: list[tuple[str, str]] = []
+    for pattern in patterns:
+        if is_lrt is not None and pattern.is_lrt != is_lrt:
+            continue
+        key = (pattern.route, pattern.direction)
+        if key not in matches and pattern.connects(norm_entry, norm_exit):
+            matches.append(key)
+    return matches

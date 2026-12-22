@@ -3,7 +3,8 @@
 The server (Python) and the browser version (JavaScript) each have their own tap pairing, route
 matching and ride ledger. `cases.json` is the one description of how both must behave.
 `tests/test_conformance.py` and `demo/tests/conformance.test.mjs` run every case against their
-engine, so the normal test commands and CI already include them.
+engine, so the normal test commands and CI already include them. Both engines pass every case;
+there is no way to mark one as an expected failure.
 
 **Changing how rides are paired, matched, merged or edited? Change `cases.json` first, then both
 engines.**
@@ -20,9 +21,3 @@ engines.**
   the fields listed for a ride are compared. `candidates` is its route choices, in order.
 
 `patterns` is the timetable all cases use. LRT lines come from each engine.
-
-## Known gaps
-
-`known_gap` says how an engine still gets a case wrong. The case must then fail in that engine:
-once the engine is fixed, the test fails until the marker is removed. Never add a marker to make
-a change pass.

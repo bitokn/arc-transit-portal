@@ -163,8 +163,8 @@ export function buildPatternsFromBundle(bundleData) {
 
 /**
  * Returns deduplicated [route, direction] candidates matching entry -> exit.
- * When isLrt is known from Arc's Service Type (ETS LRT vs ETS Local), restricts
- * search to that mode first, falling back to all modes only if nothing matches.
+ * When isLrt is known from Arc's Service Type (ETS LRT vs ETS Local), only that mode can match:
+ * a bus route that happens to link two stations is not what an LRT rider took.
  */
 export function findMatchingRoutes(entryStop, exitStop, patterns, { isLrt = null } = {}) {
   if (isSuspiciousStop(entryStop) || isSuspiciousStop(exitStop)) {
@@ -177,31 +177,17 @@ export function findMatchingRoutes(entryStop, exitStop, patterns, { isLrt = null
     return [];
   }
 
-  const search = (subset) => {
-    const seen = new Set();
-    const matches = [];
-    for (const pattern of subset) {
-      const key = `${pattern.route}\0${pattern.direction}`;
-      if (seen.has(key)) continue;
-      if (pattern.connects(normEntry, normExit)) {
-        seen.add(key);
-        matches.push([pattern.route, pattern.direction]);
-      }
+  const seen = new Set();
+  const matches = [];
+  for (const pattern of patterns) {
+    if (isLrt !== null && pattern.isLrt !== isLrt) continue;
+    const key = `${pattern.route}\0${pattern.direction}`;
+    if (!seen.has(key) && pattern.connects(normEntry, normExit)) {
+      seen.add(key);
+      matches.push([pattern.route, pattern.direction]);
     }
-    return matches;
-  };
-
-  if (isLrt !== null && isLrt !== undefined) {
-    const preferred = patterns.filter((p) => p.isLrt === Boolean(isLrt));
-    const modeMatches = search(preferred);
-    if (modeMatches.length > 0) {
-      return modeMatches;
-    }
-    const other = patterns.filter((p) => p.isLrt !== Boolean(isLrt));
-    return search(other);
   }
-
-  return search(patterns);
+  return matches;
 }
 
 /**

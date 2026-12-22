@@ -56,28 +56,18 @@ function run(ledger, step) {
   }
 }
 
-function runCase({ steps, rides: expected }) {
-  const ledger = createLedger();
-  for (const step of steps) {
-    assert.equal(run(ledger, step), step.result ?? "ok", JSON.stringify(step));
-  }
-  const seen = sortedRides(ledger).map((ride, i) => {
-    const candidates = ride.candidate_routes.map((c) => `${c.route} (${c.direction})`);
-    const fields = { ...ride, candidates };
-    return Object.fromEntries(Object.keys(expected[i] ?? {}).map((key) => [key, fields[key]]));
-  });
-  assert.deepEqual(seen, expected);
-}
-
-for (const suiteCase of SUITE.cases) {
-  const gap = suiteCase.known_gap?.js;
-  test(suiteCase.name, (t) => {
-    if (!gap) {
-      runCase(suiteCase);
-      return;
+for (const { name, steps, rides: expected } of SUITE.cases) {
+  test(name, () => {
+    const ledger = createLedger();
+    for (const step of steps) {
+      assert.equal(run(ledger, step), step.result ?? "ok", JSON.stringify(step));
     }
-    assert.throws(() => runCase(suiteCase), `${gap} is fixed here: remove its known_gap marker`);
-    t.diagnostic(`known gap ${gap}`);
+    const seen = sortedRides(ledger).map((ride, i) => {
+      const candidates = ride.candidate_routes.map((c) => `${c.route} (${c.direction})`);
+      const fields = { ...ride, candidates };
+      return Object.fromEntries(Object.keys(expected[i] ?? {}).map((key) => [key, fields[key]]));
+    });
+    assert.deepEqual(seen, expected);
   });
 }
 
