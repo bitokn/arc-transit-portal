@@ -5,6 +5,8 @@ from __future__ import annotations
 import datetime as dt
 from pathlib import Path
 
+from unittest.mock import patch
+
 import pytest
 
 from app.arc_client import (
@@ -17,6 +19,8 @@ from app.arc_client import (
     PASSWORD_FIELD,
     USERNAME_FIELD,
     fetch_arc_export,
+    fetch_arc_exports,
+    find_card_history_links,
     parse_arc_csv_bytes,
 )
 from app.config import Settings
@@ -28,6 +32,7 @@ from app.sync_service import (
     ingest_arc_csv,
     pair_taps,
     record_myarc_auth_failure,
+    run_arc_fetch_sync,
 )
 from tests.gtfs_fixture import write_fake_gtfs_zip
 
@@ -313,4 +318,101 @@ def test_sync_notes_when_bus_rides_fall_outside_timetable_dates(tmp_path: Path):
     assert "1 bus ride falls outside available ETS timetable dates (2030-01-01 to 2030-12-31)" in (
         run["summary_text"] or ""
     )
+
+
+class _MultiCardFakeSession:
+    def __init__(self, card_csvs: dict[str, str]):
+        self.headers: dict[str, str] = {}
+        self.card_csvs = card_csvs
+        self.active_card: str | None = None
+        self.login_posts = 0
+
+    def get(self, url: str, timeout: int = 30):
+        if "customer-login/" in url and "transaction-history" not in url:
+            return _FakeResponse(
+                f'<form><input name="__VIEWSTATE" value="vs1">'
+                f'<input name="{USERNAME_FIELD}" value="">'
+                f'<input name="{PASSWORD_FIELD}" value=""></form>'
+            )
+        if "transaction-history?card=" in url:
+            self.active_card = url.split("card=", 1)[1]
+            return _FakeResponse(f'<form><input name="__VIEWSTATE" value="vs_{self.active_card}"></form>')
+        raise AssertionError(f"Unexpected GET {url}")
+
+    def post(self, url: str, data: dict | None = None, timeout: int = 30):
+        data = data or {}
+        if data.get("__EVENTTARGET") == LOGIN_BUTTON:
+            self.login_posts += 1
+            links = "".join(
+                f'<a href="/customer-login/manage-gopass/transaction-history?card={cid}">Card {cid}</a>'
+                for cid in self.card_csvs
+            )
+            # Repeat the first card link to verify deduplication
+            first_cid = next(iter(self.card_csvs))
+            links += f'<a href="/customer-login/manage-gopass/transaction-history?card={first_cid}">Again</a>'
+            return _FakeResponse(links)
+        if data.get("__EVENTTARGET") == EXPORT_LINK:
+            return _FakeResponse(
+                f'<form><input name="__VIEWSTATE" value="vs_exp_{self.active_card}">'
+                f'<input name="{DATE_FROM_FIELD}" value="">'
+                f'<input name="{DATE_TO_FIELD}" value=""></form>'
+            )
+        if data.get("__EVENTTARGET") == EXPORT_BUTTON:
+            assert self.active_card is not None
+            return _FakeResponse(
+                content=self.card_csvs[self.active_card].encode("utf-8"),
+                headers={"Content-Disposition": f'attachment; filename="card_{self.active_card}.csv"'},
+            )
+        raise AssertionError(f"Unexpected POST {url} {data}")
+
+    def close(self) -> None:
+        return None
+
+
+def test_myarc_fetches_all_cards_and_pairs_each_card_independently(tmp_path: Path):
+    card1_csv = (
+        "Date,Time,Action,Description,Location,Agency,Service Type,Product,Amount,Balance\n"
+        "Jan-15-2030,08:00 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,\n"
+    )
+    card2_csv = (
+        "Date,Time,Action,Description,Location,Agency,Service Type,Product,Amount,Balance\n"
+        "Jan-15-2030,08:25 AM,Usage,Pass Use On Exit,University Station,ETS,ETS LRT,Pass,,\n"
+        "Jan-15-2030,08:10 AM,Usage,Pass Use On Entry,Corona Station,ETS,ETS LRT,Pass,,\n"
+    )
+    sess = _MultiCardFakeSession({"111": card1_csv, "222": card2_csv})
+    exports = fetch_arc_exports(
+        "arc@example.com", "pw", dt.date(2030, 1, 14), dt.date(2030, 1, 16), session=sess
+    )
+    assert sess.login_posts == 1
+    assert [name for name, _ in exports] == ["card_111.csv", "card_222.csv"]
+    assert find_card_history_links(
+        '<a href="/x/transaction-history?card=1">A</a><a href="/x/transaction-history?card=2">B</a>'
+        '<a href="/x/transaction-history?card=1">A dup</a>'
+    ) == ["/x/transaction-history?card=1", "/x/transaction-history?card=2"]
+
+    settings = _make_settings(tmp_path)
+    db = Database(settings.db_path)
+    user = db.upsert_user("owner@example.com")
+    with patch("app.sync_service.fetch_arc_exports", return_value=exports):
+        run = run_arc_fetch_sync(
+            db,
+            settings,
+            user["id"],
+            date_from=dt.date(2030, 1, 14),
+            date_to=dt.date(2030, 1, 16),
+            refresh_gtfs=False,
+        )
+
+    assert run["status"] == "ok"
+    assert run["added_count"] == 2
+    assert "Cards fetched: 2" in (run["summary_text"] or "")
+    rides = db.list_rides(user["id"], month="2030-01")
+    by_entry = {r["entry_stop"]: r for r in rides}
+    # Card 1's incomplete tap-in stayed incomplete instead of pairing with card 2's tap-out
+    assert by_entry["124 Street & 109A Avenue"]["status"] == "incomplete"
+    assert by_entry["124 Street & 109A Avenue"]["exit_stop"] is None
+    # Card 2's LRT ride paired cleanly
+    assert by_entry["Corona Station"]["exit_stop"] == "University Station"
+    assert by_entry["Corona Station"]["status"] == "needs_disambiguation"
+
 

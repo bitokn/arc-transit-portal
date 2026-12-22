@@ -8,7 +8,13 @@ from dataclasses import dataclass
 from typing import Any
 
 from app.analyzer import HistoricalAnalyzer
-from app.arc_client import ArcAuthError, ArcFetchError, RawTap, fetch_arc_export, parse_arc_csv_bytes
+from app.arc_client import (
+    ArcAuthError,
+    ArcFetchError,
+    RawTap,
+    fetch_arc_exports,
+    parse_arc_csv_bytes,
+)
 from app.config import Settings
 from app.db import Database, make_raw_tap_key
 from app.gtfs import TimetableArchive, load_timetable_archive
@@ -232,6 +238,37 @@ def ingest_arc_csv(
     patterns_override: list[RoutePattern] | None = None,
 ) -> dict[str, Any]:
     """Parses Arc CSV bytes, matches against GTFS+LRT, upserts into SQLite, and logs the run."""
+    return ingest_arc_csvs(
+        db,
+        settings,
+        user_id,
+        [(source_name, csv_bytes)],
+        trigger_type=trigger_type,
+        date_from=date_from,
+        date_to=date_to,
+        refresh_gtfs=refresh_gtfs,
+        auto_pick_first=auto_pick_first,
+        allow_time_shift=allow_time_shift,
+        patterns_override=patterns_override,
+    )
+
+
+def ingest_arc_csvs(
+    db: Database,
+    settings: Settings,
+    user_id: int,
+    csv_exports: list[tuple[str, bytes]],
+    *,
+    trigger_type: str,
+    date_from: dt.date | None = None,
+    date_to: dt.date | None = None,
+    refresh_gtfs: bool = False,
+    auto_pick_first: bool = False,
+    allow_time_shift: bool = False,
+    patterns_override: list[RoutePattern] | None = None,
+) -> dict[str, Any]:
+    """Pairs each Arc card's CSV stream independently, then matches and upserts in one sync run."""
+    source_name = ", ".join(name for name, _ in csv_exports) if csv_exports else "export.csv"
     run_id = db.create_sync_run(
         user_id,
         trigger_type=trigger_type,
@@ -249,8 +286,17 @@ def ingest_arc_csv(
                 today=settings.today_local(),
             )
 
-        taps = parse_arc_csv_bytes(csv_bytes)
-        paired, tap_warnings = pair_taps(taps)
+        paired: list[PairedTap] = []
+        tap_warnings: list[str] = []
+        for export_name, csv_bytes in csv_exports:
+            taps = parse_arc_csv_bytes(csv_bytes)
+            card_paired, card_warnings = pair_taps(taps)
+            paired.extend(card_paired)
+            if len(csv_exports) > 1:
+                tap_warnings.extend(f"[{export_name}] {w}" for w in card_warnings)
+            else:
+                tap_warnings.extend(card_warnings)
+        paired.sort(key=lambda p: p.entry.timestamp)
 
         if not paired:
             summary = f"Export: {source_name}\nNo transit rides found in this export."
@@ -290,6 +336,8 @@ def ingest_arc_csv(
         review_count = 0
         out_of_range_bus = 0
         log_lines: list[str] = [f"Source: {source_name}"]
+        if len(csv_exports) > 1:
+            log_lines.append(f"Cards fetched: {len(csv_exports)}")
         if date_from and date_to:
             log_lines.append(f"Date range: {date_from} through {date_to}")
         log_lines.extend(f"Note: {w}" for w in tap_warnings)
@@ -504,7 +552,7 @@ def run_arc_fetch_sync(
     )
 
     try:
-        filename, csv_bytes = fetch_arc_export(
+        exports = fetch_arc_exports(
             settings.myarc_email, settings.myarc_password, start, end
         )
         clear_myarc_cooldown(db)
@@ -530,13 +578,12 @@ def run_arc_fetch_sync(
             run_id, status="error", summary_text=str(exc), error_message=str(exc)
         )
 
-    return ingest_arc_csv(
+    return ingest_arc_csvs(
         db,
         settings,
         user_id,
-        csv_bytes,
+        exports,
         trigger_type="arc_fetch",
-        source_name=filename,
         date_from=start,
         date_to=end,
         refresh_gtfs=refresh_gtfs,

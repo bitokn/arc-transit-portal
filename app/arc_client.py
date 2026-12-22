@@ -104,21 +104,34 @@ def login_myarc(
     return resp.text
 
 
+def find_card_history_links(overview_html: str) -> list[str]:
+    """Finds all distinct Arc card transaction-history links on the account overview page."""
+    soup = BeautifulSoup(overview_html, "html.parser")
+    links: list[str] = []
+    seen: set[str] = set()
+    for tag in soup.find_all("a", href=re.compile(r"transaction-history\?card=")):
+        href = str(tag.get("href") or "").strip()
+        if href and href not in seen:
+            seen.add(href)
+            links.append(href)
+    if not links:
+        raise ArcFetchError(
+            "No Arc card transaction-history link found on account overview; the site may have changed."
+        )
+    return links
+
+
 def open_export_page(
     session: requests.Session,
     overview_html: str,
     *,
     base_url: str = BASE_URL,
+    card_href: str | None = None,
 ) -> str:
     """Navigates overview -> transaction-history -> export-transaction-history via postback."""
-    soup = BeautifulSoup(overview_html, "html.parser")
-    link = soup.find("a", href=re.compile(r"transaction-history\?card="))
-    if not link or not link.get("href"):
-        raise ArcFetchError(
-            "No Arc card transaction-history link found on account overview; the site may have changed."
-        )
+    href = card_href if card_href is not None else find_card_history_links(overview_html)[0]
 
-    history_url = urljoin(base_url, link["href"])
+    history_url = urljoin(base_url, href)
     try:
         history = session.get(history_url, timeout=30)
         history.raise_for_status()
@@ -176,6 +189,39 @@ def download_export_csv(
     return filename, resp.content
 
 
+def fetch_arc_exports(
+    email: str,
+    password: str,
+    start: dt.date,
+    end: dt.date,
+    *,
+    session: requests.Session | None = None,
+    base_url: str = BASE_URL,
+    login_url: str = LOGIN_URL,
+    export_url: str = EXPORT_URL,
+) -> list[tuple[str, bytes]]:
+    """Logs in to myarc.ca once and downloads the CSV export for every Arc card on the account."""
+    if not email or not password:
+        raise ArcFetchError(
+            "MYARC_EMAIL and MYARC_PASSWORD are not configured in .env on the server."
+        )
+
+    own_session = session is None
+    sess = session or requests.Session()
+    try:
+        sess.headers["User-Agent"] = "Mozilla/5.0 (bus-tracking-app-silver-guacamole)"
+        overview_html = login_myarc(sess, email, password, login_url=login_url)
+        card_hrefs = find_card_history_links(overview_html)
+        exports: list[tuple[str, bytes]] = []
+        for href in card_hrefs:
+            export_html = open_export_page(sess, overview_html, base_url=base_url, card_href=href)
+            exports.append(download_export_csv(sess, export_html, start, end, export_url=export_url))
+        return exports
+    finally:
+        if own_session:
+            sess.close()
+
+
 def fetch_arc_export(
     email: str,
     password: str,
@@ -187,7 +233,7 @@ def fetch_arc_export(
     login_url: str = LOGIN_URL,
     export_url: str = EXPORT_URL,
 ) -> tuple[str, bytes]:
-    """Performs a full myarc.ca login + CSV download and returns (filename, csv_bytes)."""
+    """Performs a full myarc.ca login + CSV download for the first Arc card."""
     if not email or not password:
         raise ArcFetchError(
             "MYARC_EMAIL and MYARC_PASSWORD are not configured in .env on the server."
