@@ -488,3 +488,66 @@ def test_rollback_restores_database_backup_after_failed_migration(tmp_path: Path
         assert healthy, f"Old release failed to restart after rollback:\n{log_file.read_text()}"
     finally:
         _stop_pid_file(pid_file)
+
+
+def test_install_release_ignores_legacy_app_dir_in_app_root(tmp_path: Path):
+    stage = _make_stage(tmp_path)
+    app_dir = tmp_path / "opt"
+    app_dir.mkdir(parents=True)
+
+    # Simulate an old-layout VM that still has /opt/bus-tracker/app without ConfigError.
+    legacy_app = app_dir / "app"
+    legacy_app.mkdir()
+    (legacy_app / "__init__.py").write_text("", encoding="utf-8")
+    (legacy_app / "config.py").write_text(
+        "def load_settings(*_a, **_kw):\n    raise RuntimeError('old app.config imported')\n",
+        encoding="utf-8",
+    )
+    (legacy_app / "main.py").write_text(
+        "def create_app():\n    raise RuntimeError('old app.main imported')\n",
+        encoding="utf-8",
+    )
+
+    unit_dest = tmp_path / "bus-tracker.service"
+    pid_file = tmp_path / "app.pid"
+    log_file = tmp_path / "app.log"
+    port = _free_port()
+
+    example = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
+    env_text = re.sub(r"^APP_SECRET_KEY=.*$", f"APP_SECRET_KEY={'x' * 48}", example, flags=re.M)
+    env_text = re.sub(
+        r"^BASE_URL=.*$", "BASE_URL=https://transit.example.com", env_text, flags=re.M
+    )
+    (app_dir / ".env").write_text(env_text, encoding="utf-8")
+
+    systemctl = _make_real_systemctl(tmp_path, app_dir, unit_dest, port, pid_file, log_file)
+    journalctl = _make_fake_bin(
+        tmp_path, "fake-journalctl", f'cat "{log_file}" 2>/dev/null || true\n'
+    )
+    env = os.environ | {
+        "APP_DIR": str(app_dir),
+        "UNIT_DEST": str(unit_dest),
+        "HEALTH_URL": f"http://127.0.0.1:{port}/health",
+        "HEALTH_TIMEOUT_SEC": "8",
+        "VENV_SOURCE": str(_venv_root()),
+        "SKIP_CHOWN": "1",
+        "SYSTEMCTL_CMD": str(systemctl),
+        "JOURNALCTL_CMD": str(journalctl),
+    }
+
+    try:
+        res = subprocess.run(
+            ["bash", str(INSTALL_SCRIPT), str(stage)],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+    finally:
+        _stop_pid_file(pid_file)
+
+    assert res.returncode == 0, f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+    assert (app_dir / "data" / "bus_tracker.db").exists()
+    assert "old app." not in (log_file.read_text(encoding="utf-8") if log_file.exists() else "")
+
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    assert "python -P -m app.cli import-legacy" in readme

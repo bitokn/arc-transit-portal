@@ -123,7 +123,7 @@ DB_PATH="$(
     PATH="${PATH}" \
     PYTHONPATH="${RELEASE_DIR}" \
     CANDIDATE_ENV="${CANDIDATE_ENV}" \
-    "${RELEASE_DIR}/.venv/bin/python" -c '
+    "${RELEASE_DIR}/.venv/bin/python" -P -c '
 import os, sys
 from pathlib import Path
 from app.config import ConfigError, load_settings

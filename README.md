@@ -136,7 +136,7 @@ You can import `bus-tracking-legacy-month-data.json` (or individual `YYYY_MM*.cs
 1. **In the Web Portal:** click **Options & Import → Import Legacy Data** and upload `bus-tracking-legacy-month-data.json`.
 2. **Via CLI on the VM:**
    ```bash
-   cd /opt/bus-tracker && sudo -u busbot PYTHONPATH=/opt/bus-tracker/current /opt/bus-tracker/current/.venv/bin/python -m app.cli import-legacy \
+   cd /opt/bus-tracker && sudo -u busbot PYTHONPATH=/opt/bus-tracker/current /opt/bus-tracker/current/.venv/bin/python -P -m app.cli import-legacy \
      /tmp/bus-tracking-legacy-month-data.json --email you@example.com
    ```
 
