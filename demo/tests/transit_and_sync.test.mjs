@@ -381,3 +381,48 @@ test("O1: checkTimetableStatus warns once the bundled timetable has ended", () =
   assert.match(expired.warningText, /has ended/i);
 });
 
+test("D12: inferred missing tap-offs stay in the review queue until accepted with one click", () => {
+  const patterns = [
+    RoutePattern.create("5", "Coliseum", [
+      "124 Street & 109A Avenue",
+      "107 Street & Jasper Avenue",
+      "Southgate Transit Centre",
+    ]),
+    ...buildLrtPatterns(),
+  ];
+  const csvText = [
+    "Date,Time,Action,Description,Location,Agency,Service Type,Product,Amount,Balance",
+    "Jan-15-2030,09:20 AM,Usage,Pass Use On Exit,University Station,ETS,ETS LRT,Pass,,",
+    "Jan-15-2030,09:05 AM,Usage,Pass Use On Entry,Southgate Station,ETS,ETS LRT,Pass,,",
+    "Jan-15-2030,09:05 AM,Usage,Pass Missing Tap Fare,Southgate Station,ETS,ETS Local,Pass,,",
+    "Jan-15-2030,08:45 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,",
+  ].join("\n") + "\n";
+
+  const ledger = createLedger();
+  const res = ingestCsvFiles(ledger, [{ name: "arc.csv", text: csvText }], patterns, {
+    inferMissingTaps: true,
+    autoPickFirst: true,
+  });
+  assert.equal(res.status, "ok");
+  assert.equal(res.inferredCount, 1);
+
+  const busRide = ledger.rides.find((r) => r.entry_stop === "124 Street & 109A Avenue");
+  assert.ok(busRide);
+  // Must stay in the review queue (not auto-confirmed), with the inferred exit one click away.
+  assert.equal(busRide.status, "incomplete");
+  assert.equal(busRide.route, null);
+  assert.equal(busRide.suggested_exit?.route, "5");
+  assert.equal(busRide.suggested_exit?.direction, "Coliseum");
+  assert.equal(busRide.suggested_exit?.exit_stop, "Southgate Transit Centre");
+  assert.equal(busRide.suggested_exit?.source, "transfer_inference");
+  assert.equal(listQueueRides(ledger).some((r) => r.id === busRide.id), true);
+
+  // Accepting the 1-click suggestion confirms the ride as guessed.
+  const accepted = applyExitSuggestion(ledger, busRide.id, patterns);
+  assert.equal(accepted.status, "confirmed");
+  assert.equal(accepted.route, "5");
+  assert.equal(accepted.exit_stop, "Southgate Transit Centre");
+  assert.equal(accepted.is_guessed, true);
+});
+
+

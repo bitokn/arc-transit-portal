@@ -341,7 +341,9 @@ export function refreshQueueAnalysis(ledger, patterns) {
   for (const r of ledger.rides) {
     if (r.is_manually_edited) continue;
     if (r.status === "incomplete") {
-      r.suggested_exit = analyzer.suggestExit(r.entry_stop, r.start_time);
+      if (r.suggested_exit?.source !== "transfer_inference") {
+        r.suggested_exit = analyzer.suggestExit(r.entry_stop, r.start_time);
+      }
     } else if (r.status === "needs_disambiguation" && r.entry_stop && r.exit_stop && patterns?.length) {
       const isLrt = r.service_type ? r.service_type === "ETS LRT" : null;
       const rawCands = findMatchingRoutes(r.entry_stop, r.exit_stop, patterns, { isLrt });
@@ -504,7 +506,8 @@ function ingestIntoDraft(
       }
     }
 
-    // Optional single-tapper inference for missing-exit rides using RoutePatterns + transfer/next taps
+    // Optional single-tapper inference for missing-exit rides using RoutePatterns + transfer/next taps.
+    // Guesses stay in the review queue with 1-click acceptance instead of being confirmed automatically.
     if (inferMissingTaps && newlyInsertedIncomplete.length > 0) {
       const updatedAnalyzer = new HistoricalAnalyzer(ledger.rides);
       for (const item of newlyInsertedIncomplete) {
@@ -516,14 +519,17 @@ function ingestIntoDraft(
           updatedAnalyzer.stopRouteCounts
         );
         if (!inf) continue;
-        item.ride.is_guessed = true;
-        item.ride.suggested_exit = null;
-        if (inf.exitStop) item.ride.exit_stop = inf.exitStop;
-        if (inf.endTimeIso) {
-          item.ride.end_time = inf.endTimeIso;
-          item.ride.duration_seconds = Math.max(0, inf.endEpochSec - item.pairedTap.entry.epochSec);
-        }
-        if (inf.candidateRoutes.length > 1 && !autoPickFirst) {
+        const durationSeconds = inf.endTimeIso
+          ? Math.max(0, inf.endEpochSec - item.pairedTap.entry.epochSec)
+          : null;
+        if (inf.candidateRoutes.length > 1) {
+          item.ride.is_guessed = true;
+          item.ride.suggested_exit = null;
+          if (inf.exitStop) item.ride.exit_stop = inf.exitStop;
+          if (inf.endTimeIso) {
+            item.ride.end_time = inf.endTimeIso;
+            item.ride.duration_seconds = durationSeconds;
+          }
           item.ride.status = "needs_disambiguation";
           item.ride.review_reason = "multiple_routes";
           item.ride.candidate_routes = inf.candidateRoutes.map(([rt, dr]) => ({
@@ -534,11 +540,15 @@ function ingestIntoDraft(
             reason: "Transfer corridor match",
           }));
         } else {
-          item.ride.route = inf.route;
-          item.ride.direction = inf.direction;
-          item.ride.status = "confirmed";
-          item.ride.review_reason = null;
-          item.ride.candidate_routes = [];
+          item.ride.suggested_exit = {
+            route: inf.route,
+            direction: inf.direction,
+            exit_stop: inf.exitStop,
+            end_time: inf.endTimeIso,
+            duration_seconds: durationSeconds ?? 0,
+            source: "transfer_inference",
+            method: inf.method,
+          };
         }
         totalInferred++;
       }

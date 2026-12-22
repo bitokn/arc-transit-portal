@@ -379,10 +379,12 @@ function renderQueue() {
           </div>`;
       } else if (r.status === "incomplete" && r.suggested_exit) {
         const s = r.suggested_exit;
+        const prefix =
+          s.source === "transfer_inference" ? "Apply transfer guess" : "Apply history suggestion";
         bodyHtml = `
           <div class="queue-card-actions">
             <button type="button" class="btn btn-primary btn-sm suggestion-btn" data-action="apply-suggestion" data-ride-id="${r.id}">
-              Apply history suggestion: ${escapeHtml(s.route)} (${escapeHtml(s.direction)}) &rarr; ${escapeHtml(s.exit_stop)} (~${escapeHtml(formatDurationShort(s.duration_seconds))})
+              ${prefix}: ${escapeHtml(s.route)} (${escapeHtml(s.direction)}) &rarr; ${escapeHtml(s.exit_stop)} (~${escapeHtml(formatDurationShort(s.duration_seconds))})
             </button>
           </div>`;
       }
