@@ -717,17 +717,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ride_id: int,
         user: dict[str, Any] = Depends(current_user),
     ) -> dict[str, Any]:
-        ride = db.get_ride(user["id"], ride_id)
-        if not ride:
+        restored = db.restore_ride(user["id"], ride_id)
+        if not restored:
             raise HTTPException(status_code=404, detail="Ride not found.")
-        restored_status = "confirmed" if ride.get("route") else "needs_review"
-        updated = db.update_ride(
-            user["id"],
-            ride_id,
-            status=restored_status,
-            mark_manual=True,
-        )
-        return {"ride": updated}
+        return {"ride": restored}
 
     # --- Calendar & Exports ---
 

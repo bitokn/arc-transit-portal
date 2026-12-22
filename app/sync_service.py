@@ -14,6 +14,7 @@ from app.config import Settings
 from app.db import Database, make_raw_tap_key
 from app.gtfs import load_all_patterns
 from app.infer import InferredTrip, infer_batch_missing_taps
+from app.ride_rules import knows_more, with_exit_tap
 from app.transit import (
     RoutePattern,
     build_lrt_patterns,
@@ -274,46 +275,42 @@ def ingest_arc_csv(
             log_lines.append(f"Date range: {date_from} through {date_to}")
         log_lines.extend(f"Note: {w}" for w in tap_warnings)
 
-        with db.batch():
-            for p in paired:
-                entry_iso = p.entry.timestamp.isoformat(timespec="seconds")
-                exit_stop = p.exit.location if p.exit else None
-                exit_iso = p.exit.timestamp.isoformat(timespec="seconds") if p.exit else None
-                raw_key = make_raw_tap_key(p.entry.location, entry_iso, exit_stop, exit_iso)
+        incoming = [
+            _classify_paired_tap(
+                p, patterns, analyzer, auto_pick_first=auto_pick_first, source=trigger_type
+            )
+            for p in paired
+        ]
+        incoming_keys = {_raw_key(ride) for ride in incoming}
 
-                # 1. Exact raw tap already recorded (confirmed, pending, edited, or soft-deleted)
-                existing = db.get_ride_by_raw_key(user_id, raw_key)
-                if existing is not None:
+        with db.batch():
+            for ride in incoming:
+                if db.get_ride_by_raw_key(user_id, _raw_key(ride)) or (
+                    ride["end_time"]
+                    and db.find_legacy_ride(user_id, ride["start_time"], ride["end_time"])
+                ):
                     skipped += 1
                     continue
 
-                # 2. Check for an existing legacy/manually-edited ride at exact same start & end times
-                if exit_iso is not None:
-                    same_span = db.find_ride_by_entry_time_and_end_time(user_id, entry_iso, exit_iso)
-                    if same_span and (same_span["is_manually_edited"] or same_span["source"] == "legacy_import"):
-                        skipped += 1
-                        continue
-
-                # 3. Check if an incomplete (in-progress) ride can be upgraded in-place now that exit arrived
-                incomplete_match = None
-                if exit_iso is not None:
-                    incomplete_match = db.find_incomplete_ride_for_entry(
-                        user_id, p.entry.location, entry_iso
-                    )
-
-                # 4. Classify and match this ride
-                ride_data = _classify_paired_tap(
-                    p, patterns, analyzer, auto_pick_first=auto_pick_first, source=trigger_type
+                stored = db.find_same_boarding(
+                    user_id, ride["raw_entry_stop"], ride["raw_entry_time"], not_in=incoming_keys
                 )
-
-                if incomplete_match is not None:
-                    saved = db.upgrade_incomplete_ride(user_id, incomplete_match["id"], ride_data)
-                    upgraded += 1
-                    log_lines.append(f"  [upgraded] {format_ride_line(saved)}")
-                else:
-                    saved = db.insert_ride(user_id, ride_data)
+                if stored is None:
+                    saved = db.insert_ride(user_id, ride)
                     added += 1
                     log_lines.append(f"  [new]      {format_ride_line(saved)}")
+                elif not knows_more(ride, stored):
+                    skipped += 1
+                    continue
+                else:
+                    saved = db.save_ride(with_exit_tap(stored, ride))
+                    if saved["status"] == "deleted" or format_ride_line(saved) == format_ride_line(
+                        stored
+                    ):
+                        skipped += 1
+                        continue
+                    upgraded += 1
+                    log_lines.append(f"  [upgraded] {format_ride_line(saved)}")
 
                 if saved["status"] == "needs_disambiguation":
                     disambiguate_count += 1
@@ -345,6 +342,12 @@ def ingest_arc_csv(
             summary_text=f"Sync failed: {exc}",
             error_message=str(exc),
         )
+
+
+def _raw_key(ride: dict[str, Any]) -> str:
+    return make_raw_tap_key(
+        ride["raw_entry_stop"], ride["raw_entry_time"], ride["raw_exit_stop"], ride["raw_exit_time"]
+    )
 
 
 def _classify_paired_tap(

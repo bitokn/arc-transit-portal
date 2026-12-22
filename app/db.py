@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
+from app.ride_rules import status_from_data
 from app.transit import normalize_stop_name
 
 
@@ -102,6 +103,28 @@ CREATE TABLE IF NOT EXISTS kv_state (
     value TEXT NOT NULL
 );
 """
+
+
+_CHANGEABLE_COLUMNS = (
+    "raw_exit_stop",
+    "raw_exit_time",
+    "route",
+    "direction",
+    "entry_stop",
+    "exit_stop",
+    "start_time",
+    "end_time",
+    "duration_seconds",
+    "is_guessed",
+    "status",
+    "review_reason",
+    "note",
+    "is_manually_edited",
+)
+
+
+def _json_or_null(value: Any) -> str | None:
+    return json.dumps(value) if value else None
 
 
 def _row_to_ride_dict(row: sqlite3.Row) -> dict[str, Any]:
@@ -278,51 +301,44 @@ class Database:
             ).fetchone()
             return _row_to_ride_dict(row) if row else None
 
-    def find_incomplete_ride_for_entry(
-        self, user_id: int, raw_entry_stop: str, raw_entry_time: str
+    def find_same_boarding(
+        self, user_id: int, raw_entry_stop: str, raw_entry_time: str, *, not_in: set[str]
     ) -> dict[str, Any] | None:
-        """Finds an unedited incomplete ride matching the exact entry stop & time."""
+        """The stored ride that began with this entry tap, whatever became of it since.
+
+        `not_in` holds the tap keys of the current import. A ride it lists itself is another
+        boarding: tapping on, off and on again within a minute makes two.
+        """
         entry_norm = normalize_stop_name(raw_entry_stop)
         with self.connection() as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM rides
-                WHERE user_id = ?
-                  AND raw_entry_time = ?
-                  AND raw_exit_time IS NULL
-                  AND status = 'incomplete'
-                  AND is_manually_edited = 0
+                WHERE user_id = ? AND raw_entry_time = ?
+                ORDER BY raw_exit_time IS NOT NULL, id
                 """,
                 (user_id, raw_entry_time),
             ).fetchall()
-            for row in rows:
-                if normalize_stop_name(row["raw_entry_stop"]) == entry_norm:
-                    return _row_to_ride_dict(row)
+        for row in rows:
+            if row["raw_tap_key"] in not_in:
+                continue
+            if normalize_stop_name(row["raw_entry_stop"]) == entry_norm:
+                return _row_to_ride_dict(row)
         return None
 
-    def find_ride_by_entry_time_and_end_time(
-        self, user_id: int, start_time: str, end_time: str | None
+    def find_legacy_ride(
+        self, user_id: int, start_time: str, end_time: str
     ) -> dict[str, Any] | None:
-        """Fallback match for legacy-imported or manually edited rides with altered stop names."""
+        """Matches a legacy ride by its times. Its stop names may have been corrected by hand."""
         with self.connection() as conn:
-            if end_time:
-                row = conn.execute(
-                    """
-                    SELECT * FROM rides
-                    WHERE user_id = ? AND start_time = ? AND end_time = ?
-                    LIMIT 1
-                    """,
-                    (user_id, start_time, end_time),
-                ).fetchone()
-            else:
-                row = conn.execute(
-                    """
-                    SELECT * FROM rides
-                    WHERE user_id = ? AND start_time = ? AND end_time IS NULL
-                    LIMIT 1
-                    """,
-                    (user_id, start_time),
-                ).fetchone()
+            row = conn.execute(
+                """
+                SELECT * FROM rides
+                WHERE user_id = ? AND start_time = ? AND end_time = ? AND source = 'legacy_import'
+                LIMIT 1
+                """,
+                (user_id, start_time, end_time),
+            ).fetchone()
             return _row_to_ride_dict(row) if row else None
 
     def find_ride_by_raw_entry_and_minute(
@@ -350,14 +366,6 @@ class Database:
             ride["raw_entry_time"],
             ride.get("raw_exit_stop"),
             ride.get("raw_exit_time"),
-        )
-        candidates_json = (
-            json.dumps(ride["candidate_routes"])
-            if ride.get("candidate_routes")
-            else None
-        )
-        suggested_json = (
-            json.dumps(ride["suggested_exit"]) if ride.get("suggested_exit") else None
         )
         with self.connection() as conn:
             cur = conn.execute(
@@ -389,8 +397,8 @@ class Database:
                     ride.get("duration_seconds"),
                     1 if ride.get("is_guessed") else 0,
                     ride["status"],
-                    candidates_json,
-                    suggested_json,
+                    _json_or_null(ride.get("candidate_routes")),
+                    _json_or_null(ride.get("suggested_exit")),
                     ride.get("review_reason"),
                     ride.get("note", ""),
                     1 if ride.get("is_manually_edited") else 0,
@@ -404,62 +412,27 @@ class Database:
             ).fetchone()
             return _row_to_ride_dict(row)
 
-    def upgrade_incomplete_ride(
-        self, user_id: int, ride_id: int, updates: dict[str, Any]
-    ) -> dict[str, Any]:
-        """Upgrades an incomplete ride in-place once its exit tap arrives."""
-        now = utc_now_iso()
-        raw_tap_key = make_raw_tap_key(
-            updates["raw_entry_stop"],
-            updates["raw_entry_time"],
-            updates.get("raw_exit_stop"),
-            updates.get("raw_exit_time"),
-        )
-        candidates_json = (
-            json.dumps(updates["candidate_routes"])
-            if updates.get("candidate_routes")
-            else None
-        )
+    def save_ride(self, ride: dict[str, Any]) -> dict[str, Any]:
+        """Writes back a ride read from this database, with every field that can change."""
+        values = {column: ride[column] for column in _CHANGEABLE_COLUMNS}
+        values |= {
+            "raw_tap_key": make_raw_tap_key(
+                ride["raw_entry_stop"],
+                ride["raw_entry_time"],
+                ride["raw_exit_stop"],
+                ride["raw_exit_time"],
+            ),
+            "candidate_routes_json": _json_or_null(ride["candidate_routes"]),
+            "suggested_exit_json": _json_or_null(ride["suggested_exit"]),
+            "updated_at": utc_now_iso(),
+        }
+        assignments = ", ".join(f"{column} = :{column}" for column in values)
         with self.connection() as conn:
             conn.execute(
-                """
-                UPDATE rides
-                SET raw_exit_stop = ?,
-                    raw_exit_time = ?,
-                    raw_tap_key = ?,
-                    route = ?,
-                    direction = ?,
-                    exit_stop = ?,
-                    end_time = ?,
-                    duration_seconds = ?,
-                    is_guessed = 0,
-                    status = ?,
-                    candidate_routes_json = ?,
-                    suggested_exit_json = NULL,
-                    review_reason = ?,
-                    updated_at = ?
-                WHERE user_id = ? AND id = ?
-                """,
-                (
-                    updates.get("raw_exit_stop"),
-                    updates.get("raw_exit_time"),
-                    raw_tap_key,
-                    updates.get("route"),
-                    updates.get("direction"),
-                    updates.get("exit_stop"),
-                    updates.get("end_time"),
-                    updates.get("duration_seconds"),
-                    updates["status"],
-                    candidates_json,
-                    updates.get("review_reason"),
-                    now,
-                    user_id,
-                    ride_id,
-                ),
+                f"UPDATE rides SET {assignments} WHERE user_id = :user_id AND id = :id",
+                values | {"user_id": ride["user_id"], "id": ride["id"]},
             )
-            row = conn.execute(
-                "SELECT * FROM rides WHERE user_id = ? AND id = ?", (user_id, ride_id)
-            ).fetchone()
+            row = conn.execute("SELECT * FROM rides WHERE id = ?", (ride["id"],)).fetchone()
             return _row_to_ride_dict(row)
 
     def update_ride(
@@ -560,15 +533,19 @@ class Database:
     def soft_delete_ride(
         self, user_id: int, ride_id: int, note: str = ""
     ) -> dict[str, Any] | None:
-        return self.update_ride(
-            user_id,
-            ride_id,
-            status="deleted",
-            note=note if note else None,
-            clear_candidates=True,
-            clear_review_reason=True,
-            mark_manual=True,
-        )
+        """Hides a ride but keeps everything else about it, so that restoring brings it all back."""
+        with self.batch():
+            ride = self.get_ride(user_id, ride_id)
+            if not ride:
+                return None
+            return self.save_ride(ride | {"status": "deleted", "note": note or ride["note"]})
+
+    def restore_ride(self, user_id: int, ride_id: int) -> dict[str, Any] | None:
+        with self.batch():
+            ride = self.get_ride(user_id, ride_id)
+            if not ride:
+                return None
+            return self.save_ride(ride | {"status": status_from_data(ride)})
 
     def list_rides(
         self,

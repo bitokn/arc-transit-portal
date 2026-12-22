@@ -203,6 +203,68 @@ export function classifyPairedTap(
   return base;
 }
 
+/* --- Rules for changing a stored ride. Same rules as app/ride_rules.py; see conformance/. --- */
+
+function secondsBetween(startIso, endIso) {
+  return endIso ? parseIsoLocal(endIso).epochSec - parseIsoLocal(startIso).epochSec : null;
+}
+
+/** The status a ride has when nobody has just confirmed or deleted it. */
+function statusFromData(ride) {
+  if (ride.review_reason === "multiple_routes") return "needs_disambiguation";
+  if (["missing_exit_tap", "missing_tap_fare"].includes(ride.review_reason)) return "incomplete";
+  if (ride.route) return "confirmed";
+  return ride.exit_stop ? "needs_review" : "incomplete";
+}
+
+/**
+ * For two readings of one boarding: does the new one improve on the stored one?
+ * A reading with an exit beats one without. Of two exits the earlier is right: the later one was
+ * paired while a tap in between had not reached Arc yet.
+ */
+function knowsMore(fresh, stored) {
+  if (!fresh.raw_exit_time) return false;
+  return !stored.raw_exit_time || fresh.raw_exit_time < stored.raw_exit_time;
+}
+
+/**
+ * The stored ride after its exit tap became known. `fresh` is the same boarding, freshly matched.
+ * The tap fills blanks and replaces guesses. What a person entered stays, and so does a deletion.
+ */
+function withExitTap(stored, fresh) {
+  const ride = {
+    ...stored,
+    raw_exit_stop: fresh.raw_exit_stop,
+    raw_exit_time: fresh.raw_exit_time,
+    raw_tap_key: fresh.raw_tap_key,
+    is_guessed: false,
+    suggested_exit: null,
+  };
+  for (const [field, rawField] of [
+    ["exit_stop", "raw_exit_stop"],
+    ["end_time", "raw_exit_time"],
+  ]) {
+    if (stored.is_guessed || !stored[field] || stored[field] === stored[rawField]) {
+      ride[field] = fresh[field];
+    }
+  }
+  ride.duration_seconds = secondsBetween(ride.start_time, ride.end_time);
+
+  const possible = fresh.candidate_routes.some(
+    (c) => c.route === stored.route && c.direction === stored.direction
+  );
+  if (stored.route && stored.is_manually_edited && (possible || !stored.is_guessed)) {
+    Object.assign(ride, { status: "confirmed", review_reason: null, candidate_routes: [] });
+  } else {
+    for (const field of ["route", "direction", "status", "review_reason", "candidate_routes"]) {
+      ride[field] = fresh[field];
+    }
+  }
+
+  if (stored.status === "deleted") ride.status = "deleted";
+  return ride;
+}
+
 export function createLedger(initialRides = [], isSampleDataset = false) {
   const rides = Array.isArray(initialRides) ? initialRides : [];
   const nextId = rides.reduce((mx, r) => Math.max(mx, Number(r.id) || 0), 0) + 1;
@@ -344,67 +406,47 @@ function ingestIntoDraft(
 
     const newlyInsertedIncomplete = [];
 
-    for (let i = 0; i < pf.paired.length; i++) {
-      const p = pf.paired[i];
-      const entryIso = p.entry.iso;
-      const exitStop = p.exit ? p.exit.location : null;
-      const exitIso = p.exit ? p.exit.iso : null;
-      const rawKey = makeRawTapKey(p.entry.location, entryIso, exitStop, exitIso);
+    const incoming = pf.paired.map((p) =>
+      classifyPairedTap(p, patterns, analyzer, { autoPickFirst, source })
+    );
+    const incomingKeys = new Set(incoming.map((ride) => ride.raw_tap_key));
 
-      // 1. Exact raw tap key match (confirmed, pending, edited, or soft-deleted)
-      const exactExisting = ledger.rides.find((r) => r.raw_tap_key === rawKey);
-      if (exactExisting) {
+    for (const [i, ride] of incoming.entries()) {
+      if (ledger.rides.some((r) => r.raw_tap_key === ride.raw_tap_key)) {
         fileSkipped++;
         continue;
       }
 
-      // 2. Same start + end span on a manually edited ride (protects rides with edited stop names)
-      if (exitIso !== null) {
-        const sameSpanEdited = ledger.rides.find(
-          (r) => r.is_manually_edited && r.start_time === entryIso && r.end_time === exitIso
-        );
-        if (sameSpanEdited) {
-          fileSkipped++;
-          continue;
-        }
-      }
+      // A stored ride that this file lists itself is another boarding: tapping on, off and on
+      // again within a minute makes two.
+      const stored = ledger.rides
+        .filter(
+          (r) =>
+            r.raw_entry_time === ride.raw_entry_time &&
+            normalizeStopName(r.raw_entry_stop) === normalizeStopName(ride.raw_entry_stop) &&
+            !incomingKeys.has(r.raw_tap_key)
+        )
+        .sort((a, b) => Boolean(a.raw_exit_time) - Boolean(b.raw_exit_time))[0];
 
-      // 3. Check if an unedited incomplete ride can be upgraded in-place now that exit arrived
-      let incompleteMatch = null;
-      if (exitIso !== null) {
-        const entryNorm = normalizeStopName(p.entry.location);
-        incompleteMatch =
-          ledger.rides.find(
-            (r) =>
-              r.raw_entry_time === entryIso &&
-              !r.raw_exit_time &&
-              r.status === "incomplete" &&
-              !r.is_manually_edited &&
-              normalizeStopName(r.raw_entry_stop) === entryNorm
-          ) || null;
-      }
-
-      const classified = classifyPairedTap(p, patterns, analyzer, {
-        autoPickFirst,
-        source,
-      });
-
-      if (incompleteMatch) {
-        Object.assign(incompleteMatch, classified, {
-          id: incompleteMatch.id,
-          note: incompleteMatch.note || "",
-        });
-        fileUpgraded++;
-        fileLines.push(`  [upgraded] ${formatRideLine(incompleteMatch)}`);
-      } else {
-        classified.id = ledger.nextId++;
-        ledger.rides.push(classified);
+      if (!stored) {
+        ride.id = ledger.nextId++;
+        ledger.rides.push(ride);
         fileAdded++;
-        fileLines.push(`  [new]      ${formatRideLine(classified)}`);
-        if (!p.exit && classified.status === "incomplete") {
+        fileLines.push(`  [new]      ${formatRideLine(ride)}`);
+        if (ride.status === "incomplete") {
           const nextEntry = i + 1 < pf.paired.length ? pf.paired[i + 1].entry : null;
-          newlyInsertedIncomplete.push({ ride: classified, pairedTap: p, nextEntry });
+          newlyInsertedIncomplete.push({ ride, pairedTap: pf.paired[i], nextEntry });
         }
+        continue;
+      }
+
+      const before = formatRideLine(stored);
+      if (knowsMore(ride, stored)) Object.assign(stored, withExitTap(stored, ride));
+      if (stored.status === "deleted" || formatRideLine(stored) === before) {
+        fileSkipped++;
+      } else {
+        fileUpgraded++;
+        fileLines.push(`  [upgraded] ${formatRideLine(stored)}`);
       }
     }
 
@@ -557,15 +599,12 @@ export function updateRide(ledger, rideId, patch, patterns = null) {
   return ride;
 }
 
+/** Hides a ride but keeps everything else about it, so that restoring brings it all back. */
 export function softDeleteRide(ledger, rideId, note = "", patterns = null) {
   const ride = ledger.rides.find((r) => r.id === rideId);
   if (!ride) return null;
   ride.status = "deleted";
   if (note) ride.note = note;
-  ride.candidate_routes = [];
-  ride.suggested_exit = null;
-  ride.review_reason = null;
-  ride.is_manually_edited = true;
   refreshQueueAnalysis(ledger, patterns);
   return ride;
 }
@@ -573,8 +612,7 @@ export function softDeleteRide(ledger, rideId, note = "", patterns = null) {
 export function restoreRide(ledger, rideId, patterns = null) {
   const ride = ledger.rides.find((r) => r.id === rideId);
   if (!ride) return null;
-  ride.status = ride.route ? "confirmed" : "needs_review";
-  ride.is_manually_edited = true;
+  ride.status = statusFromData(ride);
   refreshQueueAnalysis(ledger, patterns);
   return ride;
 }
