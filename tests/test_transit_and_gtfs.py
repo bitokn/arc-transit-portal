@@ -6,7 +6,7 @@ import datetime as dt
 from pathlib import Path
 from unittest.mock import patch
 
-from app.gtfs import build_patterns_data, get_cache_status, load_all_patterns
+from app.gtfs import build_patterns_data, get_cache_status, load_all_patterns, load_timetable_archive
 from app.transit import (
     RoutePattern,
     build_lrt_patterns,
@@ -93,3 +93,68 @@ def test_gtfs_offline_fallback_uses_cached_zip(tmp_path: Path):
         patterns, meta = load_all_patterns(cache_dir, refresh=True, today=dt.date(2030, 1, 20))
     assert meta["feed_version"] == "2030.01"
     assert len(patterns) == 10
+
+
+def test_gtfs_archive_preserves_old_timetables_and_matches_by_date(tmp_path: Path):
+    import zipfile
+
+    cache_dir = tmp_path / "gtfs_cache"
+    # Winter timetable (Jan-Mar 2030) has route 5 serving S1 -> S2 -> S3
+    write_fake_gtfs_zip(
+        cache_dir / "GTFS.zip",
+        feed_version="2030.winter",
+        feed_start_date="20300101",
+        feed_end_date="20300331",
+    )
+    archive1 = load_timetable_archive(cache_dir, refresh=False, today=dt.date(2030, 2, 1))
+    assert (cache_dir / "history" / "20300101_20300331_2030.winter.json").exists()
+    winter_patterns, covered_winter = archive1.patterns_for_date(dt.date(2030, 2, 10))
+    assert covered_winter is True
+    assert find_matching_routes(
+        "124 Street & 109A Avenue", "107 Street & Jasper Avenue", winter_patterns, is_lrt=False
+    ) == [("5", "Coliseum")]
+
+    # Spring timetable (Apr-Jun 2030) renames/replaces route 5 with route 55 on S1 -> S2 -> S3
+    spring_zip = cache_dir / "GTFS.zip"
+    with zipfile.ZipFile(spring_zip, "w") as zf:
+        zf.writestr(
+            "feed_info.txt",
+            "feed_publisher_name,feed_version,feed_start_date,feed_end_date\n"
+            "ETS,2030.spring,20300401,20300630\n",
+        )
+        zf.writestr("routes.txt", "route_id,route_short_name,route_type\n055,055,3\n")
+        zf.writestr(
+            "stops.txt",
+            "stop_id,stop_name\nS1,124 Street & 109A Avenue\nS2,107 Street & Jasper Avenue\n",
+        )
+        zf.writestr(
+            "trips.txt",
+            "route_id,trip_id,direction_id,trip_headsign\n055,T55,0,55 Downtown\n",
+        )
+        zf.writestr("stop_times.txt", "trip_id,stop_sequence,stop_id\nT55,1,S1\nT55,2,S2\n")
+
+    archive2 = load_timetable_archive(cache_dir, refresh=False, today=dt.date(2030, 5, 1))
+    assert (cache_dir / "history" / "20300401_20300630_2030.spring.json").exists()
+    assert archive2.coverage_label() == "2030-01-01 to 2030-06-30"
+
+    # A February ride still uses the archived winter timetable (route 5)
+    feb_patterns, feb_covered = archive2.patterns_for_date(dt.date(2030, 2, 15))
+    assert feb_covered is True
+    assert find_matching_routes(
+        "124 Street & 109A Avenue", "107 Street & Jasper Avenue", feb_patterns, is_lrt=False
+    ) == [("5", "Coliseum")]
+
+    # A May ride uses the current spring timetable (route 55)
+    may_patterns, may_covered = archive2.patterns_for_date(dt.date(2030, 5, 15))
+    assert may_covered is True
+    assert find_matching_routes(
+        "124 Street & 109A Avenue", "107 Street & Jasper Avenue", may_patterns, is_lrt=False
+    ) == [("55", "Downtown")]
+
+    # A ride outside all archived timetables falls back to current and flags covered=False
+    old_patterns, old_covered = archive2.patterns_for_date(dt.date(2029, 10, 1))
+    assert old_covered is False
+    assert find_matching_routes(
+        "124 Street & 109A Avenue", "107 Street & Jasper Avenue", old_patterns, is_lrt=False
+    ) == [("55", "Downtown")]
+

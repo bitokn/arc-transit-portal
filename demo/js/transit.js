@@ -213,6 +213,44 @@ export function checkTimetableStatus(bundleData, todayIso = null) {
 }
 
 /**
+ * Counts active bus rides whose date falls outside the bundled timetable's [startDate, endDate]
+ * window and returns a plain-language notice when any do.
+ */
+export function summarizeTimetableCoverage(rides, timetableStatus) {
+  const startDate = timetableStatus?.startDate || null;
+  const endDate = timetableStatus?.endDate || null;
+  if (!startDate && !endDate) {
+    return { outOfRangeCount: 0, warningText: "" };
+  }
+  let outOfRangeCount = 0;
+  for (const r of rides || []) {
+    if (!r || r.status === "deleted") continue;
+    if (r.service_type === "ETS LRT") continue;
+    const day = String(r.start_time || "").slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) continue;
+    if ((startDate && day < startDate) || (endDate && day > endDate)) {
+      outOfRangeCount++;
+    }
+  }
+  if (outOfRangeCount === 0) {
+    return { outOfRangeCount: 0, warningText: "" };
+  }
+  const span =
+    startDate && endDate
+      ? `${startDate} to ${endDate}`
+      : startDate
+        ? `from ${startDate}`
+        : `through ${endDate}`;
+  const noun = outOfRangeCount === 1 ? "bus ride falls" : "bus rides fall";
+  return {
+    outOfRangeCount,
+    warningText:
+      `${outOfRangeCount} ${noun} outside the bundled ETS timetable (${span}); ` +
+      "older or newer schedules may differ from today's routes.",
+  };
+}
+
+/**
  * Returns deduplicated [route, direction] candidates matching entry -> exit.
  * When isLrt is known from Arc's Service Type (ETS LRT vs ETS Local), only that mode can match:
  * a bus route that happens to link two stations is not what an LRT rider took.

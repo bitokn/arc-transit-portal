@@ -344,9 +344,20 @@ export function refreshQueueAnalysis(ledger, patterns) {
       if (r.suggested_exit?.source !== "transfer_inference") {
         r.suggested_exit = analyzer.suggestExit(r.entry_stop, r.start_time);
       }
-    } else if (r.status === "needs_disambiguation" && r.entry_stop && r.exit_stop && patterns?.length) {
-      const isLrt = r.service_type ? r.service_type === "ETS LRT" : null;
-      const rawCands = findMatchingRoutes(r.entry_stop, r.exit_stop, patterns, { isLrt });
+    } else if (r.status === "needs_disambiguation" && r.entry_stop && r.exit_stop) {
+      // Re-rank the choices saved when this ride was matched instead of re-matching against
+      // today's timetable (which may have dropped or changed older routes).
+      const storedCands = Array.isArray(r.candidate_routes)
+        ? r.candidate_routes.map((c) => [c.route, c.direction])
+        : [];
+      const rawCands =
+        storedCands.length > 1
+          ? storedCands
+          : patterns?.length
+            ? findMatchingRoutes(r.entry_stop, r.exit_stop, patterns, {
+                isLrt: r.service_type ? r.service_type === "ETS LRT" : null,
+              })
+            : [];
       if (rawCands.length > 1) {
         r.candidate_routes = analyzer.rankCandidates(
           r.entry_stop,

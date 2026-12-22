@@ -283,3 +283,34 @@ def test_myarc_auth_cooldown(tmp_path: Path):
     assert check_myarc_cooldown(db) is not None
     clear_myarc_cooldown(db)
     assert check_myarc_cooldown(db) is None
+
+
+def test_sync_notes_when_bus_rides_fall_outside_timetable_dates(tmp_path: Path):
+    settings = _make_settings(tmp_path)  # fake GTFS covers 2030-01-01 to 2030-12-31
+    db = Database(settings.db_path)
+    user = db.upsert_user("owner@example.com")
+
+    # One bus ride from 2029 (outside 2030 timetable) + one LRT ride from 2029 (LRT is unaffected)
+    old_csv = (
+        "Date,Time,Action,Description,Location,Agency,Service Type,Product,Amount,Balance\n"
+        "Oct-15-2029,09:15 AM,Usage,Pass Use On Exit,University Station,ETS,ETS LRT,Pass,,\n"
+        "Oct-15-2029,09:05 AM,Usage,Pass Use On Entry,Corona Station,ETS,ETS LRT,Pass,,\n"
+        "Oct-15-2029,08:58 AM,Usage,Pass Use On Exit,107 Street & Jasper Avenue,ETS,ETS Local,Pass,,\n"
+        "Oct-15-2029,08:45 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,\n"
+    ).encode("utf-8")
+
+    run = ingest_arc_csv(
+        db,
+        settings,
+        user["id"],
+        old_csv,
+        trigger_type="arc_upload",
+        source_name="old.csv",
+        refresh_gtfs=False,
+    )
+    assert run["status"] == "ok"
+    assert run["added_count"] == 2
+    assert "1 bus ride falls outside available ETS timetable dates (2030-01-01 to 2030-12-31)" in (
+        run["summary_text"] or ""
+    )
+

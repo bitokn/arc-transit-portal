@@ -30,7 +30,11 @@ import {
   softDeleteRide,
   updateRide,
 } from "./ledger.js";
-import { buildPatternsFromBundle, checkTimetableStatus } from "./transit.js";
+import {
+  buildPatternsFromBundle,
+  checkTimetableStatus,
+  summarizeTimetableCoverage,
+} from "./transit.js";
 
 const uiState = {
   patterns: [],
@@ -142,7 +146,17 @@ function getImportOptions() {
 function renderTimetableWarning() {
   const banner = $("timetable-warning-banner");
   if (!banner) return;
-  const text = uiState.timetableStatus?.warningText || "";
+  const parts = [];
+  if (uiState.timetableStatus?.warningText) {
+    parts.push(uiState.timetableStatus.warningText);
+  }
+  if (uiState.timetableStatus && !uiState.ledger.isSampleDataset) {
+    const coverage = summarizeTimetableCoverage(uiState.ledger.rides, uiState.timetableStatus);
+    if (coverage.warningText) {
+      parts.push(coverage.warningText);
+    }
+  }
+  const text = parts.join(" ");
   banner.textContent = text;
   banner.classList.toggle("hidden", !text);
 }
@@ -318,6 +332,7 @@ function renderAll() {
     $("topbar-meta").textContent = "Edmonton Arc Card & ETS GTFS Trip Reconstructor";
   }
 
+  renderTimetableWarning();
   renderSaveWarning();
   renderQueue();
 

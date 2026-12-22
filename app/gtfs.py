@@ -215,6 +215,90 @@ def build_patterns_data(zip_path: Path) -> dict:
     }
 
 
+def _parse_feed_date(raw: str | None) -> dt.date | None:
+    text = (raw or "").strip()
+    if len(text) != 8 or not text.isdigit():
+        return None
+    try:
+        return dt.datetime.strptime(text, "%Y%m%d").date()
+    except ValueError:
+        return None
+
+
+def _patterns_from_data(data: dict) -> list[RoutePattern]:
+    patterns = [
+        RoutePattern.create(t["route"], t["dir"], t["stops"], is_lrt=False)
+        for t in data.get("trips", [])
+    ]
+    patterns.extend(build_lrt_patterns())
+    return patterns
+
+
+def _archive_snapshot(cache_dir: Path, data: dict) -> None:
+    """Preserves each distinct GTFS pattern snapshot under cache_dir/history/ (~460 KB each)."""
+    version = str(data.get("feed_version") or "").strip()
+    start = str(data.get("feed_start_date") or "").strip()
+    end = str(data.get("feed_end_date") or "").strip()
+    if not (version or (start and end)):
+        return
+    safe_ver = "".join(ch if ch.isalnum() or ch in {"-", "_", "."} else "_" for ch in version) or "unknown"
+    history_dir = cache_dir / "history"
+    history_dir.mkdir(parents=True, exist_ok=True)
+    snap_path = history_dir / f"{start or '00000000'}_{end or '99999999'}_{safe_ver}.json"
+    if snap_path.exists():
+        return
+    tmp_path = history_dir / f".{snap_path.name}.part"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+    os.replace(tmp_path, snap_path)
+
+
+@dataclass(frozen=True)
+class TimetableSnapshot:
+    feed_version: str
+    start_date: dt.date | None
+    end_date: dt.date | None
+    patterns: list[RoutePattern]
+
+    def covers(self, day: dt.date) -> bool:
+        if self.start_date and day < self.start_date:
+            return False
+        if self.end_date and day > self.end_date:
+            return False
+        return bool(self.start_date or self.end_date)
+
+
+class TimetableArchive:
+    """Matches each ride against the archived ETS timetable valid on that day."""
+
+    def __init__(self, current: TimetableSnapshot, snapshots: list[TimetableSnapshot]) -> None:
+        self.current = current
+        # Prefer the newest timetable when two archived feeds overlap on transition days.
+        self.snapshots = sorted(
+            snapshots,
+            key=lambda s: (s.start_date or dt.date.min, s.end_date or dt.date.min, s.feed_version),
+            reverse=True,
+        )
+
+    def patterns_for_date(self, day: dt.date) -> tuple[list[RoutePattern], bool]:
+        """Returns (patterns, covered_by_timetable) for the given ride date."""
+        for snap in self.snapshots:
+            if snap.covers(day):
+                return snap.patterns, True
+        return self.current.patterns, False
+
+    def coverage_label(self) -> str:
+        starts = [s.start_date for s in self.snapshots if s.start_date]
+        ends = [s.end_date for s in self.snapshots if s.end_date]
+        if starts and ends:
+            return f"{min(starts).isoformat()} to {max(ends).isoformat()}"
+        if ends:
+            return f"through {max(ends).isoformat()}"
+        if starts:
+            return f"from {min(starts).isoformat()}"
+        return "unknown dates"
+
+
 @contextmanager
 def _cache_lock(cache_dir: Path) -> Iterator[None]:
     """Lets one sync at a time, in any process, download or rebuild the cache. Others then use it."""
@@ -234,12 +318,53 @@ def load_all_patterns(
     """Loads cached bus patterns (rebuilding if GTFS feed version changed) + hardcoded LRT lines."""
     with _cache_lock(cache_dir):
         data = _load_pattern_data(cache_dir, refresh=refresh, today=today, feed_url=feed_url)
-    patterns = [
-        RoutePattern.create(t["route"], t["dir"], t["stops"], is_lrt=False)
-        for t in data.get("trips", [])
+    return _patterns_from_data(data), data
+
+
+def load_timetable_archive(
+    cache_dir: Path,
+    *,
+    refresh: bool = False,
+    today: dt.date | None = None,
+    feed_url: str = FEED_URL,
+) -> TimetableArchive:
+    """Loads the current timetable plus all archived past snapshots from cache_dir/history/."""
+    with _cache_lock(cache_dir):
+        current_data = _load_pattern_data(cache_dir, refresh=refresh, today=today, feed_url=feed_url)
+        raw_snapshots: list[dict] = [current_data]
+        seen_keys = {
+            (
+                current_data.get("feed_version", ""),
+                current_data.get("feed_start_date", ""),
+                current_data.get("feed_end_date", ""),
+            )
+        }
+        history_dir = cache_dir / "history"
+        if history_dir.is_dir():
+            for path in sorted(history_dir.glob("*.json")):
+                try:
+                    snap_data = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                key = (
+                    snap_data.get("feed_version", ""),
+                    snap_data.get("feed_start_date", ""),
+                    snap_data.get("feed_end_date", ""),
+                )
+                if key not in seen_keys and isinstance(snap_data.get("trips"), list):
+                    seen_keys.add(key)
+                    raw_snapshots.append(snap_data)
+
+    snapshots = [
+        TimetableSnapshot(
+            feed_version=str(d.get("feed_version") or ""),
+            start_date=_parse_feed_date(d.get("feed_start_date")),
+            end_date=_parse_feed_date(d.get("feed_end_date")),
+            patterns=_patterns_from_data(d),
+        )
+        for d in raw_snapshots
     ]
-    patterns.extend(build_lrt_patterns())
-    return patterns, data
+    return TimetableArchive(current=snapshots[0], snapshots=snapshots)
 
 
 def _load_pattern_data(
@@ -259,6 +384,8 @@ def _load_pattern_data(
             data = None
 
     if not data or data.get("feed_version") != version:
+        if data:
+            _archive_snapshot(cache_dir, data)
         logger.info("Building bus_patterns.json for GTFS feed version %s", version)
         data = build_patterns_data(zip_path)
         tmp_json = cache_dir / "bus_patterns.json.part"
@@ -266,6 +393,7 @@ def _load_pattern_data(
             json.dump(data, f)
         os.replace(tmp_json, patterns_path)
 
+    _archive_snapshot(cache_dir, data)
     return data
 
 

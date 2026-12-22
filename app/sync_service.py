@@ -11,7 +11,7 @@ from app.analyzer import HistoricalAnalyzer
 from app.arc_client import ArcAuthError, ArcFetchError, RawTap, fetch_arc_export, parse_arc_csv_bytes
 from app.config import Settings
 from app.db import Database, make_raw_tap_key
-from app.gtfs import load_all_patterns
+from app.gtfs import TimetableArchive, load_timetable_archive
 from app.ride_rules import knows_more, with_exit_tap
 from app.transit import (
     RoutePattern,
@@ -241,10 +241,9 @@ def ingest_arc_csv(
     )
 
     try:
-        if patterns_override is not None:
-            patterns = patterns_override
-        else:
-            patterns, _ = load_all_patterns(
+        archive: TimetableArchive | None = None
+        if patterns_override is None:
+            archive = load_timetable_archive(
                 settings.gtfs_cache_dir,
                 refresh=refresh_gtfs,
                 today=settings.today_local(),
@@ -289,17 +288,32 @@ def ingest_arc_csv(
         skipped = 0
         disambiguate_count = 0
         review_count = 0
+        out_of_range_bus = 0
         log_lines: list[str] = [f"Source: {source_name}"]
         if date_from and date_to:
             log_lines.append(f"Date range: {date_from} through {date_to}")
         log_lines.extend(f"Note: {w}" for w in tap_warnings)
 
-        incoming = [
-            classify_paired_tap(
-                p, patterns, analyzer, auto_pick_first=auto_pick_first, source=trigger_type
+        incoming: list[dict[str, Any]] = []
+        for p in paired:
+            if archive is not None:
+                ride_patterns, covered = archive.patterns_for_date(p.entry.timestamp.date())
+                if not p.entry.is_lrt and not covered:
+                    out_of_range_bus += 1
+            else:
+                assert patterns_override is not None
+                ride_patterns = patterns_override
+            incoming.append(
+                classify_paired_tap(
+                    p, ride_patterns, analyzer, auto_pick_first=auto_pick_first, source=trigger_type
+                )
             )
-            for p in paired
-        ]
+        if archive is not None and out_of_range_bus > 0:
+            noun = "bus ride falls" if out_of_range_bus == 1 else "bus rides fall"
+            log_lines.append(
+                f"Note: {out_of_range_bus} {noun} outside available ETS timetable dates "
+                f"({archive.coverage_label()}); matched using the latest timetable."
+            )
         incoming_keys = {_raw_key(ride) for ride in incoming}
 
         with db.batch():
