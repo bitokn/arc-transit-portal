@@ -384,7 +384,7 @@ function renderQueue() {
               .map(
                 (c, idx) => `
               <button type="button" class="candidate-btn ${idx === 0 ? "top-pick" : ""}"
-                data-action="pick-route" data-ride-id="${r.id}"
+                data-action="pick-route" data-ride-id="${escapeHtml(r.id)}"
                 data-route="${escapeHtml(c.route)}" data-dir="${escapeHtml(c.direction)}">
                 <span class="candidate-title">${escapeHtml(c.route)} (${escapeHtml(c.direction)})</span>
                 <span class="candidate-sub">${escapeHtml(c.reason || "Schedule match")}</span>
@@ -398,7 +398,7 @@ function renderQueue() {
           s.source === "transfer_inference" ? "Apply transfer guess" : "Apply history suggestion";
         bodyHtml = `
           <div class="queue-card-actions">
-            <button type="button" class="btn btn-primary btn-sm suggestion-btn" data-action="apply-suggestion" data-ride-id="${r.id}">
+            <button type="button" class="btn btn-primary btn-sm suggestion-btn" data-action="apply-suggestion" data-ride-id="${escapeHtml(r.id)}">
               ${prefix}: ${escapeHtml(s.route)} (${escapeHtml(s.direction)}) &rarr; ${escapeHtml(s.exit_stop)} (~${escapeHtml(formatDurationShort(s.duration_seconds))})
             </button>
           </div>`;
@@ -417,8 +417,8 @@ function renderQueue() {
           </div>
           ${bodyHtml}
           <div class="queue-card-actions">
-            <button type="button" class="btn btn-secondary btn-xs" data-action="edit-ride" data-ride-id="${r.id}">Edit manually</button>
-            <button type="button" class="btn btn-danger-ghost btn-xs" data-action="delete-ride" data-ride-id="${r.id}">Delete phantom tap</button>
+            <button type="button" class="btn btn-secondary btn-xs" data-action="edit-ride" data-ride-id="${escapeHtml(r.id)}">Edit manually</button>
+            <button type="button" class="btn btn-danger-ghost btn-xs" data-action="delete-ride" data-ride-id="${escapeHtml(r.id)}">Delete phantom tap</button>
           </div>
         </article>`;
     })
@@ -445,7 +445,7 @@ function renderMonthSelector(months) {
         year: "numeric",
         timeZone: "UTC",
       });
-      return `<option value="${m.month}" ${m.month === uiState.selectedMonth ? "selected" : ""}>${escapeHtml(`${label} (${m.total_rides})`)}</option>`;
+      return `<option value="${escapeHtml(m.month)}" ${m.month === uiState.selectedMonth ? "selected" : ""}>${escapeHtml(`${label} (${m.total_rides})`)}</option>`;
     })
     .join("");
 }
@@ -478,7 +478,7 @@ function renderSelectedMonth() {
             const pending = r.status !== "confirmed" ? "pending-stripe" : "";
             const txtColor = textLuminance(r.color) > 155 ? "#000000" : "#FFFFFF";
             const tooltip = `${r.route} (${r.direction}) · ${r.time_label} · ${r.entry_stop} → ${r.exit_stop || "Unknown"} (${formatDurationShort(r.duration_seconds)})`;
-            return `<button type="button" class="cal-bar ${dimmed} ${pending}" style="background-color:${r.color};color:${txtColor}" title="${escapeHtml(tooltip)}" data-action="edit-ride" data-ride-id="${r.id}"><span>${escapeHtml(r.route)}</span></button>`;
+            return `<button type="button" class="cal-bar ${dimmed} ${pending}" style="background-color:${escapeHtml(r.color)};color:${txtColor}" title="${escapeHtml(tooltip)}" data-action="edit-ride" data-ride-id="${escapeHtml(r.id)}"><span>${escapeHtml(r.route)}</span></button>`;
           })
           .join("");
         cells.push(
@@ -497,7 +497,7 @@ function renderSelectedMonth() {
       .map((item) => {
         const key = `${item.route}||${item.direction}`;
         const active = uiState.routeFilter === key ? "active" : "";
-        return `<button type="button" class="legend-item ${active}" data-filter-key="${escapeHtml(key)}"><span class="legend-swatch" style="background:${item.color}"></span><span>${escapeHtml(item.label)}</span></button>`;
+        return `<button type="button" class="legend-item ${active}" data-filter-key="${escapeHtml(key)}"><span class="legend-swatch" style="background:${escapeHtml(item.color)}"></span><span>${escapeHtml(item.label)}</span></button>`;
       })
       .join("");
   }
@@ -520,8 +520,8 @@ function renderSelectedMonth() {
             : "";
         const actionBtn =
           r.status === "deleted"
-            ? `<button type="button" class="btn btn-secondary btn-xs" data-action="restore-ride" data-ride-id="${r.id}">Restore</button>`
-            : `<button type="button" class="btn btn-secondary btn-xs" data-action="edit-ride" data-ride-id="${r.id}">Edit</button>`;
+            ? `<button type="button" class="btn btn-secondary btn-xs" data-action="restore-ride" data-ride-id="${escapeHtml(r.id)}">Restore</button>`
+            : `<button type="button" class="btn btn-secondary btn-xs" data-action="edit-ride" data-ride-id="${escapeHtml(r.id)}">Edit</button>`;
         return `
           <tr>
             <td class="mono">${escapeHtml(start)} &ndash; ${escapeHtml(end)}</td>

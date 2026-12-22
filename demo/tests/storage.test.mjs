@@ -155,8 +155,22 @@ test("an import with one blocked file changes nothing", () => {
 
 test("D11: a backup restores every ride exactly", () => {
   const rides = [
-    { id: 1, raw_tap_key: "a|t1|b|t2", route: "5", note: 'edited, "by hand"', status: "confirmed" },
-    { id: 7, raw_tap_key: "a|t3||", route: null, note: "", status: "deleted" },
+    {
+      id: 1,
+      raw_tap_key: "a|t1|b|t2",
+      start_time: "2030-01-15T08:45:00",
+      route: "5",
+      note: 'edited, "by hand"',
+      status: "confirmed",
+    },
+    {
+      id: 7,
+      raw_tap_key: "a|t3||",
+      start_time: "2030-01-16T09:10:00",
+      route: null,
+      note: "",
+      status: "deleted",
+    },
   ];
   const restored = restoreBackup(exportBackup(createLedger(structuredClone(rides))));
   assert.deepEqual(restored.rides, rides);
@@ -176,3 +190,41 @@ test("D11: a file that is not a backup is refused", () => {
   }
 });
 
+test("restoreBackup refuses rides with missing or unsafe id, start_time, end_time, or status", () => {
+  const wrap = (rides) => JSON.stringify({ version: 1, rides });
+  const badBackups = [
+    // Missing or invalid id (including HTML payloads and duplicates)
+    wrap([{ start_time: "2030-01-15T08:45:00", status: "confirmed" }]),
+    wrap([{ id: null, start_time: "2030-01-15T08:45:00", status: "confirmed" }]),
+    wrap([{ id: "1", start_time: "2030-01-15T08:45:00", status: "confirmed" }]),
+    wrap([{ id: '<img src=x onerror="alert(1)">', start_time: "2030-01-15T08:45:00", status: "confirmed" }]),
+    wrap([{ id: 0, start_time: "2030-01-15T08:45:00", status: "confirmed" }]),
+    wrap([{ id: -5, start_time: "2030-01-15T08:45:00", status: "confirmed" }]),
+    wrap([{ id: 1.5, start_time: "2030-01-15T08:45:00", status: "confirmed" }]),
+    wrap([
+      { id: 1, start_time: "2030-01-15T08:45:00", status: "confirmed" },
+      { id: 1, start_time: "2030-01-15T09:45:00", status: "confirmed" },
+    ]),
+    // Missing or invalid start_time / end_time
+    wrap([{ id: 1, status: "confirmed" }]),
+    wrap([{ id: 1, start_time: "", status: "confirmed" }]),
+    wrap([{ id: 1, start_time: "not-a-timestamp", status: "confirmed" }]),
+    wrap([{ id: 1, start_time: "2030-02-30T08:45:00", status: "confirmed" }]),
+    wrap([{ id: 1, start_time: "2030-01-15T08:45:00Z", status: "confirmed" }]),
+    wrap([{ id: 1, start_time: "2030-01-15T08:45:00", end_time: "bad", status: "confirmed" }]),
+    // Missing or unknown status
+    wrap([{ id: 1, start_time: "2030-01-15T08:45:00" }]),
+    wrap([{ id: 1, start_time: "2030-01-15T08:45:00", status: "injected" }]),
+  ];
+
+  for (const raw of badBackups) {
+    assert.throws(() => restoreBackup(raw), Error, `expected refusal for ${raw}`);
+  }
+});
+
+test("demo/js/app.js escapes ride ids in all HTML template attributes", async () => {
+  const fs = await import("node:fs");
+  const appJs = fs.readFileSync(new URL("../js/app.js", import.meta.url), "utf8");
+  assert.doesNotMatch(appJs, /data-ride-id="\$\{r\.id\}"/);
+  assert.match(appJs, /data-ride-id="\$\{escapeHtml\(r\.id\)\}"/);
+});

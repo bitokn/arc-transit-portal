@@ -731,16 +731,69 @@ function browserStorage() {
   }
 }
 
+const VALID_RIDE_STATUSES = new Set([
+  "confirmed",
+  "needs_disambiguation",
+  "needs_review",
+  "incomplete",
+  "deleted",
+]);
+
+function isValidSavedTime(value) {
+  return typeof value === "string" && LOCAL_TIME.test(value) && parseIsoLocal(value) !== null;
+}
+
+function isValidSavedRide(ride) {
+  if (ride === null || typeof ride !== "object" || Array.isArray(ride)) return false;
+  if (!Number.isSafeInteger(ride.id) || ride.id <= 0) return false;
+  if (!isValidSavedTime(ride.start_time)) return false;
+  if (ride.end_time !== undefined && ride.end_time !== null && ride.end_time !== "") {
+    if (!isValidSavedTime(ride.end_time)) return false;
+  }
+  if (typeof ride.status !== "string" || !VALID_RIDE_STATUSES.has(ride.status)) return false;
+  if (
+    ride.review_reason !== undefined &&
+    ride.review_reason !== null &&
+    typeof ride.review_reason !== "string"
+  ) {
+    return false;
+  }
+  if (
+    ride.candidate_routes !== undefined &&
+    (!Array.isArray(ride.candidate_routes) ||
+      !ride.candidate_routes.every((c) => c !== null && typeof c === "object" && !Array.isArray(c)))
+  ) {
+    return false;
+  }
+  if (
+    ride.suggested_exit !== undefined &&
+    ride.suggested_exit !== null &&
+    (typeof ride.suggested_exit !== "object" || Array.isArray(ride.suggested_exit))
+  ) {
+    return false;
+  }
+  return true;
+}
+
 /** Reads a save made by this version of the page. Returns null for anything else. */
 function parseSaved(raw) {
   try {
     const parsed = JSON.parse(raw);
     const saved = Array.isArray(parsed) ? { rides: parsed } : parsed;
-    const readable =
-      (saved?.version ?? STORAGE_VERSION) === STORAGE_VERSION &&
-      Array.isArray(saved?.rides) &&
-      saved.rides.every((ride) => ride !== null && typeof ride === "object" && !Array.isArray(ride));
-    return readable ? { ...saved, revision: Number(saved.revision) || 0 } : null;
+    if (
+      saved === null ||
+      typeof saved !== "object" ||
+      (saved.version ?? STORAGE_VERSION) !== STORAGE_VERSION ||
+      !Array.isArray(saved.rides)
+    ) {
+      return null;
+    }
+    const seenIds = new Set();
+    for (const ride of saved.rides) {
+      if (!isValidSavedRide(ride) || seenIds.has(ride.id)) return null;
+      seenIds.add(ride.id);
+    }
+    return { ...saved, revision: Number(saved.revision) || 0 };
   } catch {
     return null;
   }
