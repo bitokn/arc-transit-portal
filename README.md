@@ -15,7 +15,7 @@ Access it from any device where you are signed into Google to run `transit` sync
 - **myarc.ca ±1h time-shift protection:** blocks and warns if an export's timestamps are shifted ±60 minutes relative to your saved history so shifted duplicates are never written.
 - **Strict route matching:**
   - Uses Arc's `Service Type` (`ETS LRT` vs `ETS Local`) to prevent bus/LRT cross-matches.
-  - Rejects `entry == exit`, handles loop routes across all stop occurrences, and flags `RSFS Default Location` / impossible durations into the **Needs Your Answer** review queue.
+  - Rejects `entry == exit`, handles loop routes across all stop occurrences, and asks you about `RSFS Default Location` taps and impossible durations instead of guessing.
 - **History-ranked disambiguation & missing-tap suggestions:** candidate routes are ranked by your personal riding frequency (stop pair, hour window, weekday), and missing tap-offs show a 1-click historical exit suggestion.
 - **Low-RAM PNG calendar renderer:** renders monthly calendar PNGs with **Pillow** (~10 MB RAM) instead of Matplotlib (~154 MB RAM), preserving the exact per-month color palette, route sort order, and +40% direction shading from `visualize_calendar.py`.
 - **Google OAuth2 (PKCE) with strict email allowlist:** locked to `ALLOWED_GOOGLE_EMAILS`, with a `users` table and `user_id` foreign keys ready for multi-user support later.

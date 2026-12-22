@@ -46,7 +46,7 @@ CSV_HEADER = [
 
 
 def sample_fixture_patterns() -> list[RoutePattern]:
-    """Loads the small fixed timetable used to verify the Oct-Nov 2025 synthetic sample CSV."""
+    """Loads the small fixed timetable used to verify the Sep-Oct 2026 synthetic sample CSV."""
     data = json.loads(SAMPLE_FIXTURE_PATH.read_text(encoding="utf-8"))
     patterns = [
         RoutePattern.create(t["route"], t["dir"], t["stops"], is_lrt=False)
@@ -186,10 +186,12 @@ def generate_synthetic_sample_csv() -> str:
     Design guarantees:
     - Deterministic output from fixed PRNG seed (no personal taps, dates, or residential stops).
     - Exclusively uses public Edmonton Transit Centres, LRT Stations, and commercial avenues.
-    - Spans two full months (Oct & Nov 2025) so month navigation, route color assignment, and +40%
+    - Spans two full months (Sep & Oct 2026) so month navigation, route color assignment, and +40%
       return-direction shading are immediately visible.
-    - Includes four deliberate edge cases in November 2025 so the 'Needs Your Answer' review queue
-      is demoable in one click:
+    - Every ride starts near where the last one ended, as real days do, so that the page can guess
+      a missing exit from the next boarding.
+    - Includes four deliberate edge cases in October 2026 so the questions are demoable in one
+      click:
         1. Overlapping LRT corridor (Corona -> University Station: Capital Line vs Metro Line)
         2. Overlapping bus corridor (University TC -> 107 St & 82 Ave: Route 4 vs Route 8)
         3. Missing tap-off at University TC Bay B (with 1-click HistoricalAnalyzer suggestion)
@@ -221,11 +223,11 @@ def generate_synthetic_sample_csv() -> str:
         events.append((end, seq, row_exit))
         seq += 1
 
-    start_day = dt.date(2025, 10, 1)
-    end_day = dt.date(2025, 11, 28)
+    start_day = dt.date(2026, 9, 1)
+    end_day = dt.date(2026, 10, 30)
 
     # Add two synthetic monthly pass/purse load rows (non-tap rows that parser cleanly ignores)
-    for load_dt in (dt.datetime(2025, 10, 1, 7, 15), dt.datetime(2025, 11, 1, 7, 20)):
+    for load_dt in (dt.datetime(2026, 9, 1, 7, 15), dt.datetime(2026, 10, 1, 7, 20)):
         _, load_row = _make_tap_row(
             load_dt,
             action="Load",
@@ -239,215 +241,176 @@ def generate_synthetic_sample_csv() -> str:
         events.append((load_dt, seq, load_row))
         seq += 1
 
-    cur = start_day
-    while cur <= end_day:
-        wd = cur.weekday()  # Mon=0 .. Sun=6
+    def at(day: dt.date, hour: int, minute: int) -> dt.datetime:
+        return dt.datetime(day.year, day.month, day.day, hour, minute)
 
-        # Skip special manual demo dates in late November so their exact timestamps never collide
-        if cur in {
-            dt.date(2025, 11, 25),
-            dt.date(2025, 11, 26),
-            dt.date(2025, 11, 27),
-            dt.date(2025, 11, 28),
-        }:
-            cur += dt.timedelta(days=1)
+    def push_chain(start: dt.datetime, legs: list[tuple[int, int, str, str, bool]]) -> None:
+        """Connected rides, each: minutes of waiting, minutes on board, from, to, whether LRT."""
+        t = start
+        for wait, on_board, entry_stop, exit_stop, is_lrt in legs:
+            t += dt.timedelta(minutes=wait)
+            push_ride(t, on_board, entry_stop, exit_stop, is_lrt=is_lrt)
+            t += dt.timedelta(minutes=on_board)
+
+    def valley(wait: int, *, homeward: bool) -> tuple[int, int, str, str, bool]:
+        stops = ("Bonnie Doon Stop", "Churchill Station")
+        entry_stop, exit_stop = reversed(stops) if homeward else stops
+        return wait, rng.randint(13, 16), entry_stop, exit_stop, True
+
+    minutes = rng.randint
+    southgate, churchill = "Southgate Station", "Churchill Station"
+    jasper, westmount = "109 Street & Jasper Avenue", "Westmount Transit Centre"
+    market = "NAIT Blatchford Market Station"
+    mall = "West Edmonton Mall Transit Centre Bay A"
+
+    # The days of the late October demo cases below, so that their exact times never collide.
+    demo_days = {dt.date(2026, 10, day) for day in (27, 28, 29, 30)}
+    for offset in range((end_day - start_day).days + 1):
+        cur = start_day + dt.timedelta(days=offset)
+        wd = cur.weekday()  # Mon=0 .. Sun=6
+        # About 12% of weekdays at home, and about half of the weekend.
+        if cur in demo_days or rng.random() > (0.88 if wd < 5 else 0.55):
             continue
 
-        if wd < 5:
-            # Weekday commute rhythm (skipping ~12% of weekdays for WFH / variety)
-            if rng.random() < 0.88:
-                am_hour = 8
-                am_min = rng.randint(4, 24)
-                pm_hour = 17
-                pm_min = rng.randint(6, 34)
-
-                if wd in {0, 2, 4}:
-                    # Mon/Wed/Fri: Route 4 between Capilano TC and University TC
-                    push_ride(
-                        dt.datetime(cur.year, cur.month, cur.day, am_hour, am_min),
-                        rng.randint(22, 27),
-                        "Capilano Transit Centre Bay B",
-                        "University Transit Centre Bay D",
-                        is_lrt=False,
-                    )
-                    push_ride(
-                        dt.datetime(cur.year, cur.month, cur.day, pm_hour, pm_min),
-                        rng.randint(23, 28),
-                        "University Transit Centre Bay B",
-                        "Capilano Transit Centre Bay A",
-                        is_lrt=False,
-                    )
-                else:
-                    # Tue/Thu: Multi-leg Valley + Capital LRT via Churchill/Downtown & Southgate
-                    t1 = dt.datetime(cur.year, cur.month, cur.day, am_hour - 1, rng.randint(44, 56))
-                    d1 = rng.randint(13, 16)
-                    push_ride(t1, d1, "Bonnie Doon Stop", "Churchill Station", is_lrt=True)
-
-                    t2 = t1 + dt.timedelta(minutes=d1 + rng.randint(5, 8))
-                    d2 = rng.randint(16, 19)
-                    push_ride(t2, d2, "Southgate Station", "University Station", is_lrt=True)
-
-                    # Evening return on Capital Line + Route 55 or Valley Line
-                    t3 = dt.datetime(cur.year, cur.month, cur.day, pm_hour, pm_min)
-                    d3 = rng.randint(15, 19)
-                    push_ride(t3, d3, "University Station", "Southgate Station", is_lrt=True)
-
-                    if rng.random() < 0.45:
-                        t4 = t3 + dt.timedelta(minutes=d3 + 42)
-                        push_ride(
-                            t4,
-                            rng.randint(13, 16),
-                            "Churchill Station",
-                            "Bonnie Doon Stop",
-                            is_lrt=True,
-                        )
-
-                # Occasional midday Jasper Ave or Metro Line NAIT errand (~25% of weekdays)
-                if rng.random() < 0.24:
-                    noon_t = dt.datetime(cur.year, cur.month, cur.day, 12, rng.randint(10, 32))
-                    if wd % 2 == 0:
-                        push_ride(
-                            noon_t,
-                            rng.randint(13, 17),
-                            "Westmount Transit Centre",
-                            "109 Street & Jasper Avenue",
-                            is_lrt=False,
-                        )
-                        push_ride(
-                            noon_t + dt.timedelta(minutes=65),
-                            rng.randint(14, 18),
-                            "109 Street & Jasper Avenue",
-                            "Westmount Transit Centre",
-                            is_lrt=False,
-                        )
-                    else:
-                        push_ride(
-                            noon_t,
-                            rng.randint(11, 14),
-                            "Churchill Station",
-                            "NAIT Blatchford Market Station",
-                            is_lrt=True,
-                        )
-                        push_ride(
-                            noon_t + dt.timedelta(minutes=75),
-                            rng.randint(11, 14),
-                            "NAIT Blatchford Market Station",
-                            "Churchill Station",
-                            is_lrt=True,
-                        )
+        if wd in {0, 2, 4}:
+            # Mon/Wed/Fri: route 4 to the university and back, now and then an evening downtown.
+            push_ride(
+                at(cur, 8, minutes(4, 24)),
+                minutes(22, 27),
+                "Capilano Transit Centre Bay B",
+                "University Transit Centre Bay D",
+            )
+            push_ride(
+                at(cur, 17, minutes(6, 34)),
+                minutes(23, 28),
+                "University Transit Centre Bay B",
+                "Capilano Transit Centre Bay A",
+            )
+            if rng.random() < 0.24:
+                evening = [valley(0, homeward=False), valley(minutes(110, 160), homeward=True)]
+                push_chain(at(cur, 18, minutes(30, 50)), evening)
+        elif wd in {1, 3}:
+            # Tue/Thu: Valley Line and Capital Line to Southgate, and the same way back.
+            to_work = (minutes(5, 8), minutes(17, 20), churchill, southgate, True)
+            push_chain(at(cur, 7, minutes(44, 56)), [valley(0, homeward=False), to_work])
+            from_work = (0, minutes(17, 20), southgate, churchill, True)
+            push_chain(
+                at(cur, 17, minutes(6, 34)), [from_work, valley(minutes(4, 9), homeward=True)]
+            )
+        elif wd == 5 and rng.random() < 0.5:
+            # Saturday: route 4 to West Edmonton Mall, home by way of Southgate.
+            push_chain(
+                at(cur, minutes(10, 12), minutes(5, 45)),
+                [
+                    (0, minutes(48, 55), "Capilano Transit Centre Bay B", mall, False),
+                    (
+                        minutes(150, 190),
+                        minutes(26, 32),
+                        mall,
+                        "Southgate Transit Centre Bay D",
+                        False,
+                    ),
+                    (minutes(5, 9), minutes(17, 20), southgate, churchill, True),
+                    valley(minutes(4, 9), homeward=True),
+                ],
+            )
+        elif wd == 5:
+            # Saturday: downtown, a walk along Jasper Avenue and route 5 to Westmount.
+            push_chain(
+                at(cur, minutes(10, 12), minutes(5, 45)),
+                [
+                    valley(0, homeward=False),
+                    (minutes(18, 30), minutes(14, 18), jasper, westmount, False),
+                    (minutes(70, 110), minutes(13, 17), westmount, jasper, False),
+                    valley(minutes(18, 30), homeward=True),
+                ],
+            )
         else:
-            # Weekend trips (~55% of weekend days): Route 55 to WEM or Valley Line downtown
-            if rng.random() < 0.55:
-                wk_t = dt.datetime(
-                    cur.year, cur.month, cur.day, rng.randint(10, 12), rng.randint(5, 45)
-                )
-                if wd == 5:
-                    push_ride(
-                        wk_t,
-                        rng.randint(25, 31),
-                        "Southgate Transit Centre Bay D",
-                        "West Edmonton Mall Transit Centre Bay A",
-                        is_lrt=False,
-                    )
-                    push_ride(
-                        wk_t + dt.timedelta(hours=3, minutes=rng.randint(10, 35)),
-                        rng.randint(26, 32),
-                        "West Edmonton Mall Transit Centre Bay A",
-                        "Southgate Transit Centre Bay D",
-                        is_lrt=False,
-                    )
-                else:
-                    push_ride(
-                        wk_t,
-                        rng.randint(13, 16),
-                        "Bonnie Doon Stop",
-                        "Churchill Station",
-                        is_lrt=True,
-                    )
-                    push_ride(
-                        wk_t + dt.timedelta(hours=2, minutes=rng.randint(15, 40)),
-                        rng.randint(13, 16),
-                        "Churchill Station",
-                        "Bonnie Doon Stop",
-                        is_lrt=True,
-                    )
+            # Sunday: the market at Blatchford.
+            push_chain(
+                at(cur, minutes(10, 12), minutes(5, 45)),
+                [
+                    valley(0, homeward=False),
+                    (minutes(4, 9), minutes(11, 14), churchill, market, True),
+                    (minutes(60, 100), minutes(11, 14), market, churchill, True),
+                    valley(minutes(4, 9), homeward=True),
+                ],
+            )
 
-        cur += dt.timedelta(days=1)
+    # --- Deliberate October 2026 Demo & Edge-Case Days ---
 
-    # --- Deliberate November 2025 Demo & Edge-Case Days ---
-
-    # Tue Nov 25, 2025: Morning commute + Case 1 (overlapping LRT: Corona -> University)
+    # Tue Oct 27, 2026: Morning downtown + Case 1 (overlapping LRT: Corona -> University)
     push_ride(
-        dt.datetime(2025, 11, 25, 8, 12),
-        24,
-        "Capilano Transit Centre Bay B",
-        "University Transit Centre Bay D",
-        is_lrt=False,
+        dt.datetime(2026, 10, 27, 8, 12),
+        14,
+        "Bonnie Doon Stop",
+        "Churchill Station",
+        is_lrt=True,
     )
     push_ride(
-        dt.datetime(2025, 11, 25, 13, 18),
+        dt.datetime(2026, 10, 27, 13, 18),
         9,
         "Corona Station",
         "University Station",
         is_lrt=True,
     )
     push_ride(
-        dt.datetime(2025, 11, 25, 17, 19),
+        dt.datetime(2026, 10, 27, 17, 19),
         25,
         "University Transit Centre Bay B",
         "Capilano Transit Centre Bay A",
         is_lrt=False,
     )
 
-    # Wed Nov 26, 2025: Morning commute + Case 2 (overlapping Whyte Ave bus: Route 4 vs 8)
+    # Wed Oct 28, 2026: Morning commute + Case 2 (overlapping Whyte Ave bus: Route 4 vs 8)
     push_ride(
-        dt.datetime(2025, 11, 26, 8, 9),
+        dt.datetime(2026, 10, 28, 8, 9),
         25,
         "Capilano Transit Centre Bay B",
         "University Transit Centre Bay D",
         is_lrt=False,
     )
     push_ride(
-        dt.datetime(2025, 11, 26, 12, 22),
+        dt.datetime(2026, 10, 28, 12, 22),
         8,
         "University Transit Centre Bay C",
         "107 Street & 82 Avenue",
         is_lrt=False,
     )
     push_ride(
-        dt.datetime(2025, 11, 26, 17, 14),
+        dt.datetime(2026, 10, 28, 17, 14),
         26,
         "University Transit Centre Bay B",
         "Capilano Transit Centre Bay A",
         is_lrt=False,
     )
 
-    # Thu Nov 27, 2025: Case 4 (broken reader GPS 'RSFS Default Location') + normal afternoon return
+    # Thu Oct 29, 2026: Case 4 (broken reader GPS 'RSFS Default Location') + normal afternoon return
     push_ride(
-        dt.datetime(2025, 11, 27, 8, 16),
+        dt.datetime(2026, 10, 29, 8, 16),
         23,
         "Capilano Transit Centre Bay B",
         "RSFS Default Location",
         is_lrt=False,
     )
     push_ride(
-        dt.datetime(2025, 11, 27, 17, 21),
+        dt.datetime(2026, 10, 29, 17, 21),
         24,
         "University Transit Centre Bay B",
         "Capilano Transit Centre Bay A",
         is_lrt=False,
     )
 
-    # Fri Nov 28, 2025: Morning commute + Case 3 (forgot to tap off leaving University TC Bay B)
+    # Fri Oct 30, 2026: Morning commute + Case 3 (forgot to tap off leaving University TC Bay B)
     push_ride(
-        dt.datetime(2025, 11, 28, 8, 11),
+        dt.datetime(2026, 10, 30, 8, 11),
         24,
         "Capilano Transit Centre Bay B",
         "University Transit Centre Bay D",
         is_lrt=False,
     )
-    missing_entry_ts = dt.datetime(2025, 11, 28, 17, 16)
-    missing_fare_ts = dt.datetime(2025, 11, 28, 19, 4)
+    missing_entry_ts = dt.datetime(2026, 10, 30, 17, 16)
+    missing_fare_ts = dt.datetime(2026, 10, 30, 19, 4)
     _, row_m_entry = _make_tap_row(
         missing_entry_ts,
         description="Pass Use On Entry",

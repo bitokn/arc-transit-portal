@@ -289,7 +289,7 @@ test("smoke test: synthetic sample dataset loads, reconstructs trips, resolves q
   const months = listMonths(ledger);
   assert.deepEqual(
     months.map((m) => m.month),
-    ["2025-11", "2025-10"]
+    ["2026-10", "2026-09"]
   );
 
   // Verify queue contains all 4 demoable correction workflows
@@ -356,10 +356,10 @@ test("smoke test: synthetic sample dataset loads, reconstructs trips, resolves q
   assert.equal(listQueueRides(reloaded).length, 0);
 
   // Calendar payload and CSV export work cleanly
-  const novCal = buildMonthCalendarPayloadFromRides(reloaded.rides, 2025, 11);
-  assert.ok(novCal.total_rides >= 50);
-  assert.ok(novCal.legend.some((l) => l.route === "Capital Line"));
-  assert.ok(novCal.legend.some((l) => l.route === "Valley Line"));
+  const octCal = buildMonthCalendarPayloadFromRides(reloaded.rides, 2026, 10);
+  assert.ok(octCal.total_rides >= 50);
+  assert.ok(octCal.legend.some((l) => l.route === "Capital Line"));
+  assert.ok(octCal.legend.some((l) => l.route === "Valley Line"));
 
   const csvOut = ridesToCsvString(reloaded.rides.slice(0, 5));
   assert.ok(csvOut.startsWith("Route,Direction,Entry Stop,Exit Stop,Start Time,End Time,Duration,Is Guessed,Status,Note\n"));

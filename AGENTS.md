@@ -18,6 +18,10 @@ Guidelines for anyone (human or agent) maintaining `bitokn/arc-transit-portal`.
    success when a save or import failed.
 5. **Do not merge the two UIs or rewrite one engine into the other language** without explicit
    owner approval.
+6. **The two pages share one look.** `app/static/styles.css` and `demo/styles.css` are the same
+   file: change one, copy it over the other (`tests/test_shared_look.py` compares them). A function
+   with the same name in `app/static/app.js` and `demo/js/app.js` does the same job on both pages,
+   so fix it in both.
 
 ## Operational & Privacy Rules
 

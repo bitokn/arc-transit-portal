@@ -117,14 +117,30 @@ class RidePatchRequest(BaseModel):
     ) = None
 
 
+class _PortalFiles(StaticFiles):
+    """The portal's own CSS, scripts and fonts. Browsers may keep them but must ask whether they
+    changed, so an update never mixes a new page with old styles."""
+
+    def file_response(self, *args: Any, **kwargs: Any) -> Response:
+        response = super().file_response(*args, **kwargs)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
 def _message_page(title: str, text: str, *links: tuple[str, str], status_code: int) -> HTMLResponse:
     """Small HTML page. Every value is escaped here, so callers can pass outside text safely."""
     link_html = "".join(
-        f'<p><a href="{escape(href)}">{escape(label)}</a></p>' for href, label in links
+        f'<a class="btn btn-lg" href="{escape(href)}">{escape(label)}</a>' for href, label in links
     )
     return HTMLResponse(
-        f'<!doctype html><html lang="en"><meta charset="utf-8"><title>{escape(title)}</title>'
-        f"<h1>{escape(title)}</h1><p>{escape(text)}</p>{link_html}</html>",
+        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        f"<title>{escape(title)}</title>"
+        '<link rel="icon" href="/static/icon.svg" type="image/svg+xml">'
+        '<link rel="stylesheet" href="/static/styles.css?v=2"></head>'
+        '<body><main class="gate"><section class="gate-card">'
+        f"<h1>{escape(title)}</h1><p>{escape(text)}</p>{link_html}"
+        "</section></main></body></html>",
         status_code=status_code,
     )
 
@@ -216,7 +232,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.auth = auth
 
     if STATIC_DIR.exists():
-        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+        app.mount("/static", _PortalFiles(directory=str(STATIC_DIR)), name="static")
 
     def current_user(request: Request) -> dict[str, Any]:
         return auth.require_user(request)
@@ -365,7 +381,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             code_shown = error if _OAUTH_ERROR_CODE.fullmatch(error) else "unknown_error"
             return _message_page(
                 "Sign-in cancelled",
-                f"Google returned: {code_shown}",
+                f"Google did not sign you in ({code_shown}). You can try again.",
                 ("/", "Back to portal"),
                 status_code=400,
             )

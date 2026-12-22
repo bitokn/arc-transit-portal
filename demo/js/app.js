@@ -1,22 +1,15 @@
 /**
- * Arc Transit Portal — Public Zero-Login Client-Side Application Controller.
- * Everything runs locally in the visitor's browser (GitHub Pages compatible, zero server calls).
+ * Arc Transit Portal, the public page. Everything runs in the visitor's browser: files are read
+ * here, rides are kept in localStorage, and no request ever carries ride data.
  */
 
-import {
-  buildMonthCalendarPayloadFromRides,
-  renderCalendarPngBlob,
-  textLuminance,
-} from "./calendar.js";
+import { buildMonthCalendarPayloadFromRides, renderCalendarPngBlob } from "./calendar.js";
 import {
   STORAGE_KEY,
   applyExitSuggestion,
   clearLedgerStorage,
   createLedger,
-  disambiguateRide,
   exportBackup,
-  formatDurationShort,
-  formatRideLine,
   ingestCsvFiles,
   listMonths,
   listQueueRides,
@@ -33,83 +26,34 @@ import {
 import {
   buildPatternsFromBundle,
   checkTimetableStatus,
+  linkedStops,
+  normalizeStopName,
   summarizeTimetableCoverage,
 } from "./transit.js";
 
-const uiState = {
+const state = {
   patterns: [],
-  feedVersion: null,
-  timetableStatus: null,
+  timetable: null,
   ledger: createLedger(),
-  selectedMonth: null,
-  activeView: "calendar",
-  routeFilter: null,
-  hasParseLog: false,
+  month: null, // "YYYY-MM"
+  view: "calendar",
+  calendar: null, // the month on screen, from the calendar engine
+  colors: new Map(), // "Route||Direction" -> fill, for that month
+  rides: [], // the same month, for the list and the text
+  questions: [], // see listQuestions()
+  areQuestionsOpen: false,
+  askKey: null, // the question on the card
+  askAt: 0, // its place among the questions
+  askedAt: 0, // when it came up, so that a double click does not answer the next one too
+  askEach: new Set(), // shared questions that are asked ride by ride instead
+  routeFilter: null, // "Route||Direction"
+  freshIds: new Set(), // rides that were just added to others, shown arriving once
+  preview: null, // the sample month on the first visit
 };
 
 const $ = (id) => document.getElementById(id);
 
-function showToast(msg) {
-  const el = $("toast");
-  el.textContent = msg;
-  el.classList.remove("hidden");
-  clearTimeout(showToast._t);
-  showToast._t = setTimeout(() => el.classList.add("hidden"), 3800);
-}
-
-const plural = (n, noun) => `${n} ${noun}${n === 1 ? "" : "s"}`;
-
-function ownRideCount() {
-  if (uiState.ledger.isSampleDataset) return 0;
-  return uiState.ledger.rides.filter((r) => r.status !== "deleted").length;
-}
-
-/** An empty ledger that may replace the current save. Fill it first, then swap it in. */
-function emptyReplacement() {
-  return { ...createLedger(), revision: uiState.ledger.revision, saveError: uiState.ledger.saveError };
-}
-
-/** Saves and redraws. Claims success only if the browser really stored the change. */
-function commit(successMessage) {
-  const saved = saveLedgerToStorage(uiState.ledger);
-  if (uiState.ledger.saveError === "conflict") {
-    uiState.ledger = loadLedgerFromStorage();
-    renderAll();
-    showToast("Your rides changed in another tab, so this change was not saved. Please try again.");
-    return;
-  }
-  renderAll();
-  showToast(saved ? successMessage : "Not saved. See the warning above.");
-}
-
-function renderSaveWarning() {
-  const { saveError, setAside } = uiState.ledger;
-  let text = "";
-  if (saveError === "storage") {
-    text =
-      "Your rides are not being saved: this browser is out of storage space or blocks it for this site. " +
-      'Click "Back up" to save a JSON copy before you close this page.';
-  } else if (saveError === "unreadable") {
-    text =
-      "The rides saved in this browser could not be read. They were left untouched, so nothing new can be saved here.";
-  } else if (setAside) {
-    text =
-      "The rides saved in this browser could not be read. They were set aside, not deleted, and this list starts empty.";
-  }
-  $("save-warning-banner").textContent = text;
-  $("save-warning-banner").classList.toggle("hidden", !text);
-}
-
-let persistenceRequested = false;
-function requestPersistentStorage() {
-  if (persistenceRequested) return;
-  persistenceRequested = true;
-  try {
-    navigator.storage?.persist?.().catch?.(() => {});
-  } catch {
-    // Best-effort only; some browsers restrict or omit navigator.storage.
-  }
-}
+/* ---------- Text ---------- */
 
 function escapeHtml(str) {
   return String(str ?? "")
@@ -120,788 +64,1672 @@ function escapeHtml(str) {
     .replaceAll("'", "&#39;");
 }
 
-function syncOptionCheckboxes(sourcePrefix) {
-  const pairs = [
-    ["opt-infer-missing", "opt-infer-missing-compact"],
-    ["opt-auto-pick", "opt-auto-pick-compact"],
-    ["opt-allow-shift", "opt-allow-shift-compact"],
-  ];
-  for (const [heroId, compactId] of pairs) {
-    if (sourcePrefix === "compact") {
-      $(heroId).checked = $(compactId).checked;
-    } else {
-      $(compactId).checked = $(heroId).checked;
-    }
-  }
+const icon = (name) => `<svg class="icon" aria-hidden="true"><use href="#i-${name}" /></svg>`;
+const plural = (n, noun) => `${n} ${noun}${n === 1 ? "" : "s"}`;
+const capital = (text) => text.charAt(0).toUpperCase() + text.slice(1);
+
+/** A calendar date has no time zone. Noon UTC keeps it on the right day everywhere. */
+function dateText(isoDate, options) {
+  const noon = new Date(`${isoDate.slice(0, 10)}T12:00:00Z`);
+  return noon.toLocaleDateString("en-US", { timeZone: "UTC", ...options });
 }
 
-function getImportOptions() {
-  return {
-    inferMissingTaps: $("opt-infer-missing").checked,
-    autoPickFirst: $("opt-auto-pick").checked,
-    allowTimeShift: $("opt-allow-shift").checked,
-  };
+const longDay = (iso) => dateText(iso, { weekday: "long", month: "long", day: "numeric" });
+const shortDay = (iso) => dateText(iso, { weekday: "short", month: "short", day: "numeric" });
+const plainDay = (iso) => dateText(iso, { month: "short", day: "numeric" });
+const fullDate = (iso) => dateText(iso, { month: "short", day: "numeric", year: "numeric" });
+const monthName = (month) => dateText(`${month}-15`, { month: "long", year: "numeric" });
+const monthOnly = (month) => dateText(`${month}-15`, { month: "long" });
+const clock = (iso) => String(iso || "").slice(11, 16);
+const todayInEdmonton = () => new Date().toLocaleDateString("sv-SE", { timeZone: "America/Edmonton" });
+
+function lengthText(seconds) {
+  if (!(seconds > 0)) return "";
+  const minutes = Math.max(1, Math.round(seconds / 60));
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  if (!hours) return `${minutes} min`;
+  return rest ? `${hours} h ${rest} min` : `${hours} h`;
 }
 
-function renderTimetableWarning() {
-  const banner = $("timetable-warning-banner");
-  if (!banner) return;
-  const parts = [];
-  if (uiState.timetableStatus?.warningText) {
-    parts.push(uiState.timetableStatus.warningText);
-  }
-  if (uiState.timetableStatus && !uiState.ledger.isSampleDataset) {
-    const coverage = summarizeTimetableCoverage(uiState.ledger.rides, uiState.timetableStatus);
-    if (coverage.warningText) {
-      parts.push(coverage.warningText);
-    }
-  }
-  const text = parts.join(" ");
-  banner.textContent = text;
-  banner.classList.toggle("hidden", !text);
+function shiftDate(isoDate, days) {
+  const d = new Date(`${isoDate}T12:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
 }
 
-async function ensurePatternsLoaded() {
-  if (uiState.patterns.length > 0) return uiState.patterns;
-  const resp = await fetch("./data/bus_patterns.json");
-  if (!resp.ok) {
-    throw new Error(`Could not load ETS GTFS patterns (${resp.status}).`);
-  }
-  const bundle = await resp.json();
-  uiState.patterns = buildPatternsFromBundle(bundle);
-  uiState.timetableStatus = checkTimetableStatus(bundle);
-  uiState.feedVersion = uiState.timetableStatus.feedVersion;
-  const expiryLabel = uiState.timetableStatus.isExpired
-    ? ` · expired ${uiState.timetableStatus.endDate}`
-    : "";
-  $("gtfs-badge").textContent =
-    `ETS GTFS ${uiState.feedVersion} · ${uiState.patterns.length} patterns${expiryLabel}`;
-  renderTimetableWarning();
-  return uiState.patterns;
-}
+/* ETS gives every word of a destination a capital: "Kingsway Tc Via Nait". This is for reading
+   only; a ride keeps the name it was saved with, so that its colour and history stay together. */
 
-async function handleUploadedFiles(fileList) {
-  const files = Array.from(fileList || []).filter(
-    (f) => f && (f.name.toLowerCase().endsWith(".csv") || f.type.includes("csv") || f.type === "text/plain" || f.type === "")
-  );
-  if (files.length === 0) {
-    showToast("Please select one or more Arc .csv files.");
-    return;
-  }
+const SPELLINGS = {
+  Am: "AM", Cmn: "Common", "Gov'T": "Gov't", He: "HE", Hs: "HS", Jj: "JJ", Macdonald: "MacDonald",
+  Macewan: "MacEwan", Mccaffery: "McCaffery", Mcnally: "McNally", Mcqueen: "McQueen", Nait: "NAIT",
+  Pm: "PM", Rah: "RAH", Sjt: "SJT", Tc: "TC", Wem: "WEM",
+};
+const SMALL_WORDS = new Set(["And", "At", "In", "Of", "The", "To", "Via"]);
 
-  $("shift-warning-banner").classList.add("hidden");
-  try {
-    const patterns = await ensurePatternsLoaded();
-    const texts = await Promise.all(
-      files.map(async (f) => ({ name: f.name, text: await f.text() }))
-    );
-
-    // A visitor's own CSVs replace the synthetic sample, but only once they have been read.
-    const replacesSample = uiState.ledger.isSampleDataset && uiState.ledger.rides.length > 0;
-    const target = replacesSample ? emptyReplacement() : uiState.ledger;
-    const res = ingestCsvFiles(target, texts, patterns, {
-      ...getImportOptions(),
-      source: "csv_upload",
-      isSample: false,
+function nameText(name) {
+  return String(name || "")
+    .replace(/^\| /, "")
+    .replaceAll(" | ", ", ")
+    .replace(/[A-Za-z']+/g, (word, at) => {
+      if (at > 0 && SMALL_WORDS.has(word)) return word.toLowerCase();
+      return Object.hasOwn(SPELLINGS, word) ? SPELLINGS[word] : word;
     });
-
-    if (res.status === "warning") {
-      $("shift-warning-banner").textContent = res.errorMessage || res.summaryText;
-      $("shift-warning-banner").classList.remove("hidden");
-      showToast("Blocked shifted CSV export (±60m check).");
-      return;
-    }
-
-    showParseLog(
-      `Processed ${plural(files.length, "CSV")} (${res.addedCount} new, ${res.upgradedCount} upgraded, ${res.skippedCount} skipped)`,
-      res.summaryText,
-      false
-    );
-    if (res.addedCount + res.upgradedCount + res.skippedCount === 0) {
-      showToast("No rides found in that file. Nothing was changed.");
-      return;
-    }
-
-    uiState.ledger = target;
-    if (replacesSample) {
-      uiState.selectedMonth = null;
-      uiState.routeFilter = null;
-    }
-
-    requestPersistentStorage();
-
-    if (replacesSample) {
-      commit(`Replaced sample data with ${plural(res.addedCount, "ride")} from your CSV.`);
-    } else if (res.upgradedCount > 0) {
-      commit(`Added ${res.addedCount}, upgraded ${plural(res.upgradedCount, "in-progress ride")}.`);
-    } else if (res.addedCount > 0) {
-      commit(`Loaded ${plural(res.addedCount, "new ride")} (${res.skippedCount} duplicates skipped).`);
-    } else {
-      commit(`All ${plural(res.skippedCount, "ride")} already in browser (edits preserved).`);
-    }
-  } catch (err) {
-    showToast(err.message || "Failed to parse CSV.");
-  } finally {
-    $("file-input").value = "";
-  }
 }
 
-async function loadSampleDataset() {
-  const own = ownRideCount();
-  if (
-    own > 0 &&
-    !window.confirm(
-      `Replace your ${plural(own, "saved ride")} with sample data? Your rides exist only in this browser and cannot be recovered.`
-    )
-  ) {
-    return;
-  }
+/** Keeps the bay letter on the same line as the word "Bay". */
+const stopText = (name) => String(name || "").replace(/ Bay (\w+)$/, " Bay\u00a0$1");
 
-  const btns = [$("try-sample-btn"), $("reload-sample-btn")];
-  for (const b of btns) if (b) b.disabled = true;
-  $("shift-warning-banner").classList.add("hidden");
+/* ---------- Routes and their colours ---------- */
 
-  try {
-    const [patterns, csvResp] = await Promise.all([
-      ensurePatternsLoaded(),
-      fetch("./data/sample_arc_export.csv"),
-    ]);
-    if (!csvResp.ok) {
-      throw new Error(`Could not load sample dataset (${csvResp.status}).`);
-    }
-    const csvText = await csvResp.text();
+// The calendar engine names a ride without a route this way; the ride itself holds null.
+const NO_ROUTE = "Unknown Route";
+const NO_DIRECTION = "Unknown Dir";
 
-    const sample = emptyReplacement();
-    const res = ingestCsvFiles(
-      sample,
-      [{ name: "sample_arc_export.csv", text: csvText }],
-      patterns,
-      {
-        autoPickFirst: false,
-        allowTimeShift: false,
-        inferMissingTaps: false,
-        source: "sample_data",
-        isSample: true,
-      }
-    );
+const hasRoute = (r) => Boolean(r.route) && r.route !== NO_ROUTE;
+const routeKey = (r) => `${r.route || NO_ROUTE}||${r.direction || NO_DIRECTION}`;
+const shortRoute = (route) => route.replace(/ Line$/, "");
+const directionText = (r) => (r.direction && r.direction !== NO_DIRECTION ? nameText(r.direction) : "");
 
-    uiState.ledger = sample;
-    uiState.selectedMonth = null;
-    uiState.routeFilter = null;
-    showParseLog(
-      `Loaded synthetic sample dataset (${res.addedCount} rides across Oct–Nov 2025)`,
-      res.summaryText,
-      false
-    );
-    commit(`Loaded ${res.addedCount} synthetic sample rides — ${res.disambiguateCount + res.reviewCount} items ready in review queue.`);
-  } catch (err) {
-    showToast(err.message || "Could not load sample data.");
-  } finally {
-    for (const b of btns) if (b) b.disabled = false;
-  }
+function routeText(r) {
+  if (!hasRoute(r)) return "Route not known yet";
+  return [r.route, directionText(r)].filter(Boolean).join(" ");
 }
 
-function showParseLog(title, text, autoOpen = false) {
-  uiState.hasParseLog = true;
-  $("parse-output-title").textContent = title;
-  $("parse-output-pre").textContent = text;
-  $("toggle-log-btn").classList.remove("hidden");
-  $("parse-output-box").classList.toggle("hidden", !autoOpen);
-}
-
-function renderAll() {
-  const activeCount = uiState.ledger.rides.filter((r) => r.status !== "deleted").length;
-  const hasAnyRides = uiState.ledger.rides.length > 0;
-
-  // Toggle full hero vs compact top bar
-  $("hero-view").classList.toggle("hidden", hasAnyRides);
-  $("landing-panel").classList.toggle("hero-panel", !hasAnyRides);
-  $("compact-upload-view").classList.toggle("hidden", !hasAnyRides);
-  if (!hasAnyRides) {
-    $("compact-options-drawer").classList.add("hidden");
-  }
-  $("sample-dataset-badge").classList.toggle(
-    "hidden",
-    !hasAnyRides || !uiState.ledger.isSampleDataset
-  );
-
-  if (activeCount > 0) {
-    const label = uiState.ledger.isSampleDataset ? "synthetic sample rides" : "rides saved in browser";
-    $("topbar-meta").textContent = `${activeCount} ${label} · America/Edmonton`;
-  } else {
-    $("topbar-meta").textContent = "Edmonton Arc Card & ETS GTFS Trip Reconstructor";
-  }
-
-  renderTimetableWarning();
-  renderSaveWarning();
-  renderQueue();
-
-  const months = listMonths(uiState.ledger);
-  if (activeCount === 0 && !uiState.ledger.rides.some((r) => r.status === "deleted")) {
-    $("workspace-section").classList.add("hidden");
-    return;
-  }
-  $("workspace-section").classList.remove("hidden");
-
-  if (!uiState.selectedMonth || !months.some((m) => m.month === uiState.selectedMonth)) {
-    const fallbackMonth =
-      months[0]?.month ||
-      uiState.ledger.rides[0]?.start_time?.slice(0, 7) ||
-      "2025-11";
-    uiState.selectedMonth = fallbackMonth;
-  }
-
-  renderMonthSelector(months);
-  renderSelectedMonth();
-}
-
-function renderQueue() {
-  const queue = listQueueRides(uiState.ledger);
-  const section = $("queue-section");
-  const list = $("queue-list");
-  $("queue-count-badge").textContent = String(queue.length);
-
-  if (queue.length === 0) {
-    section.classList.add("hidden");
-    list.innerHTML = "";
-    return;
-  }
-  section.classList.remove("hidden");
-
-  list.innerHTML = queue
-    .map((r) => {
-      const startLabel = (r.start_time || "").replace("T", " ").slice(0, 16);
-      const endLabel = r.end_time ? r.end_time.slice(11, 16) : "No exit tap";
-      const durLabel = formatDurationShort(r.duration_seconds);
-      const exitLabel = r.exit_stop || "Unknown exit";
-      const reasonText = (r.review_reason || r.status).replaceAll("_", " ");
-
-      let bodyHtml = "";
-      if (r.status === "needs_disambiguation" && r.candidate_routes?.length) {
-        bodyHtml = `
-          <div class="candidate-grid">
-            ${r.candidate_routes
-              .map(
-                (c, idx) => `
-              <button type="button" class="candidate-btn ${idx === 0 ? "top-pick" : ""}"
-                data-action="pick-route" data-ride-id="${escapeHtml(r.id)}"
-                data-route="${escapeHtml(c.route)}" data-dir="${escapeHtml(c.direction)}">
-                <span class="candidate-title">${escapeHtml(c.route)} (${escapeHtml(c.direction)})</span>
-                <span class="candidate-sub">${escapeHtml(c.reason || "Schedule match")}</span>
-              </button>`
-              )
-              .join("")}
-          </div>`;
-      } else if (r.status === "incomplete" && r.suggested_exit) {
-        const s = r.suggested_exit;
-        const prefix =
-          s.source === "transfer_inference" ? "Apply transfer guess" : "Apply history suggestion";
-        bodyHtml = `
-          <div class="queue-card-actions">
-            <button type="button" class="btn btn-primary btn-sm suggestion-btn" data-action="apply-suggestion" data-ride-id="${escapeHtml(r.id)}">
-              ${prefix}: ${escapeHtml(s.route)} (${escapeHtml(s.direction)}) &rarr; ${escapeHtml(s.exit_stop)} (~${escapeHtml(formatDurationShort(s.duration_seconds))})
-            </button>
-          </div>`;
-      }
-
-      return `
-        <article class="queue-card">
-          <div>
-            <div class="queue-card-top">
-              <div>
-                <div class="queue-stops">${escapeHtml(r.entry_stop)} &rarr; ${escapeHtml(exitLabel)}</div>
-                <div class="queue-time">${escapeHtml(startLabel)} &ndash; ${escapeHtml(endLabel)} · ${escapeHtml(durLabel)}${r.service_type ? ` · ${escapeHtml(r.service_type)}` : ""}</div>
-              </div>
-              <span class="status-tag status-${escapeHtml(r.status)}">${escapeHtml(reasonText)}</span>
-            </div>
-          </div>
-          ${bodyHtml}
-          <div class="queue-card-actions">
-            <button type="button" class="btn btn-secondary btn-xs" data-action="edit-ride" data-ride-id="${escapeHtml(r.id)}">Edit manually</button>
-            <button type="button" class="btn btn-danger-ghost btn-xs" data-action="delete-ride" data-ride-id="${escapeHtml(r.id)}">Delete phantom tap</button>
-          </div>
-        </article>`;
-    })
-    .join("");
-}
-
-function renderMonthSelector(months) {
-  const known = new Map(months.map((m) => [m.month, m]));
-  if (uiState.selectedMonth && !known.has(uiState.selectedMonth)) {
-    known.set(uiState.selectedMonth, {
-      month: uiState.selectedMonth,
-      total_rides: 0,
-      confirmed_rides: 0,
-      pending_rides: 0,
-    });
-  }
-  const sorted = Array.from(known.values()).sort((a, b) => b.month.localeCompare(a.month));
-
-  $("month-select").innerHTML = sorted
-    .map((m) => {
-      const [y, mo] = m.month.split("-").map(Number);
-      const label = new Date(Date.UTC(y, mo - 1, 15)).toLocaleString("en-CA", {
-        month: "long",
-        year: "numeric",
-        timeZone: "UTC",
-      });
-      return `<option value="${escapeHtml(m.month)}" ${m.month === uiState.selectedMonth ? "selected" : ""}>${escapeHtml(`${label} (${m.total_rides})`)}</option>`;
-    })
-    .join("");
-}
-
-function renderSelectedMonth() {
-  if (!uiState.selectedMonth) return;
-  const [year, month] = uiState.selectedMonth.split("-").map(Number);
-
-  // 1. Calendar View
-  const calData = buildMonthCalendarPayloadFromRides(uiState.ledger.rides, year, month);
-  $("cal-month-title").textContent = calData.month_name;
-  $("cal-month-stats").textContent = `${calData.total_rides} ride${calData.total_rides === 1 ? "" : "s"}`;
-
-  const cells = [];
-  for (const week of calData.weeks) {
-    for (const day of week) {
-      if (day === 0) {
-        cells.push(`<div class="cal-cell empty" aria-hidden="true"></div>`);
-        continue;
-      }
-      const dayRides = calData.days[String(day)] || [];
-      if (dayRides.length === 0) {
-        cells.push(`<div class="cal-cell"><span class="cal-day-badge">${day}</span></div>`);
-      } else {
-        const dayColor = textLuminance(dayRides[0].color) > 155 ? "#000000" : "#FFFFFF";
-        const bars = dayRides
-          .map((r) => {
-            const key = `${r.route}||${r.direction}`;
-            const dimmed = uiState.routeFilter && uiState.routeFilter !== key ? "dimmed" : "";
-            const pending = r.status !== "confirmed" ? "pending-stripe" : "";
-            const txtColor = textLuminance(r.color) > 155 ? "#000000" : "#FFFFFF";
-            const tooltip = `${r.route} (${r.direction}) · ${r.time_label} · ${r.entry_stop} → ${r.exit_stop || "Unknown"} (${formatDurationShort(r.duration_seconds)})`;
-            return `<button type="button" class="cal-bar ${dimmed} ${pending}" style="background-color:${escapeHtml(r.color)};color:${txtColor}" title="${escapeHtml(tooltip)}" data-action="edit-ride" data-ride-id="${escapeHtml(r.id)}"><span>${escapeHtml(r.route)}</span></button>`;
-          })
-          .join("");
-        cells.push(
-          `<div class="cal-cell has-rides"><span class="cal-day-badge" style="color:${dayColor}">${day}</span>${bars}</div>`
-        );
-      }
-    }
-  }
-  $("calendar-grid").innerHTML = cells.join("");
-
-  $("clear-filter-btn").classList.toggle("hidden", !uiState.routeFilter);
-  if (!calData.legend.length) {
-    $("calendar-legend").innerHTML = `<p class="muted small">No rides in ${escapeHtml(calData.month_name)}.</p>`;
-  } else {
-    $("calendar-legend").innerHTML = calData.legend
-      .map((item) => {
-        const key = `${item.route}||${item.direction}`;
-        const active = uiState.routeFilter === key ? "active" : "";
-        return `<button type="button" class="legend-item ${active}" data-filter-key="${escapeHtml(key)}"><span class="legend-swatch" style="background:${escapeHtml(item.color)}"></span><span>${escapeHtml(item.label)}</span></button>`;
-      })
-      .join("");
-  }
-
-  // 2. Trip List View
-  const includeDeleted = $("show-deleted-toggle").checked;
-  const tableRides = listRidesForMonth(uiState.ledger, uiState.selectedMonth, { includeDeleted });
-  $("table-count-label").textContent = `${tableRides.length} ride${tableRides.length === 1 ? "" : "s"} in ${uiState.selectedMonth}`;
-  if (tableRides.length === 0) {
-    $("rides-table-body").innerHTML = `<tr><td colspan="5" class="muted">No rides recorded in this month.</td></tr>`;
-  } else {
-    $("rides-table-body").innerHTML = tableRides
-      .map((r) => {
-        const start = (r.start_time || "").replace("T", " ").slice(0, 16);
-        const end = r.end_time ? r.end_time.slice(11, 16) : "—";
-        const routeText = r.route ? `${r.route} (${r.direction || ""})` : "Unknown";
-        const statusBadge =
-          r.status !== "confirmed"
-            ? ` <span class="status-tag status-${escapeHtml(r.status)}">${escapeHtml(r.status.replaceAll("_", " "))}</span>`
-            : "";
-        const actionBtn =
-          r.status === "deleted"
-            ? `<button type="button" class="btn btn-secondary btn-xs" data-action="restore-ride" data-ride-id="${escapeHtml(r.id)}">Restore</button>`
-            : `<button type="button" class="btn btn-secondary btn-xs" data-action="edit-ride" data-ride-id="${escapeHtml(r.id)}">Edit</button>`;
-        return `
-          <tr>
-            <td class="mono">${escapeHtml(start)} &ndash; ${escapeHtml(end)}</td>
-            <td><strong>${escapeHtml(routeText)}</strong>${r.is_guessed ? ' <span class="muted tiny">(guessed)</span>' : ""}${statusBadge}</td>
-            <td>${escapeHtml(r.entry_stop)} &rarr; ${escapeHtml(r.exit_stop || "Unknown")}${r.note ? `<div class="muted tiny">Note: ${escapeHtml(r.note)}</div>` : ""}</td>
-            <td class="mono">${escapeHtml(formatDurationShort(r.duration_seconds))}</td>
-            <td>${actionBtn}</td>
-          </tr>`;
-      })
-      .join("");
-  }
-
-  // 3. Plain Text Output View
-  const activeMonthRides = listRidesForMonth(uiState.ledger, uiState.selectedMonth, {
-    includeDeleted: false,
+/** White where it reads well on the route colour (4.5:1 or better), otherwise black. */
+function textOn(hex) {
+  const n = parseInt(hex.slice(1), 16);
+  const [r, g, b] = [n >> 16, (n >> 8) & 255, n & 255].map((v) => {
+    const c = v / 255;
+    return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
   });
-  $("plain-text-output").textContent =
-    activeMonthRides.map((r) => formatRideLine(r)).join("\n") ||
-    "No rides recorded in this month.";
+  return 1.05 / (0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05) >= 4.5 ? "#ffffff" : "#000000";
 }
 
-function shiftMonth(delta) {
-  if (!uiState.selectedMonth) return;
-  const [y, m] = uiState.selectedMonth.split("-").map(Number);
-  const d = new Date(Date.UTC(y, m - 1 + delta, 15));
-  uiState.selectedMonth = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
-  uiState.routeFilter = null;
+function fill(r) {
+  const color = hasRoute(r) ? r.color || state.colors.get(routeKey(r)) : null;
+  return /^#[0-9a-f]{6}$/i.test(color || "") ? `--c:${color};--on:${textOn(color)}` : "";
+}
+
+function badge(r) {
+  if (!hasRoute(r)) return `<span class="badge badge-unknown">?</span>`;
+  return `<span class="badge" style="${fill(r)}">${escapeHtml(shortRoute(r.route))}</span>`;
+}
+
+/* ---------- Pieces used in several places ---------- */
+
+const rideTimes = (r) =>
+  r.end_time ? `${clock(r.start_time)} – ${clock(r.end_time)}` : clock(r.start_time);
+
+const rideWhen = (r) =>
+  [shortDay(r.start_time), rideTimes(r), lengthText(r.duration_seconds)].filter(Boolean).join(" · ");
+
+/** "at least" as long as some ride has no length. A length that is in question does not count. */
+function totalText(rides) {
+  const timed = rides.filter((r) => r.duration_seconds > 0 && r.review_reason !== "unusual_duration");
+  const total = lengthText(timed.reduce((sum, r) => sum + r.duration_seconds, 0));
+  return total && timed.length < rides.length ? `at least ${total}` : total;
+}
+
+/** The two stops, joined by the line that was ridden. */
+function legHtml(r) {
+  const end = r.exit_stop
+    ? `<li>${escapeHtml(stopText(r.exit_stop))}</li>`
+    : `<li class="leg-none">No exit tap</li>`;
+  return `<ol class="leg ${r.exit_stop ? "" : "leg-open"}"><li>${escapeHtml(stopText(r.entry_stop))}</li>${end}</ol>`;
+}
+
+function rideCardHtml(r) {
+  const about = [rideTimes(r), lengthText(r.duration_seconds), r.is_guessed ? "guessed" : ""];
+  const name = hasRoute(r) ? directionText(r) : routeText(r);
+  return `
+    <div class="ride-top">${badge(r)}<span>${escapeHtml(name)}</span></div>
+    <p class="ride-when">${about.filter(Boolean).join(" · ")}</p>
+    ${legHtml(r)}
+    ${r.note ? `<p class="ride-note">${escapeHtml(r.note)}</p>` : ""}`;
+}
+
+/** Fills a part of the page again. The focus stays on the same ride or day, or moves to the button
+ *  that took its place. */
+function redraw(container, html) {
+  const buttons = () => [...container.querySelectorAll("button")];
+  const focused = buttons().indexOf(document.activeElement);
+  const was = { ...document.activeElement?.dataset };
+  container.innerHTML = html;
+  if (focused < 0) return;
+  const now = buttons();
+  const isSame = (b) => ["action", "rideId", "date", "key"].every((name) => b.dataset[name] === was[name]);
+  (now.find(isSame) || now[Math.min(focused, now.length - 1)] || $("main")).focus({ preventScroll: true });
+}
+
+/* ---------- Messages ---------- */
+
+/** A short message at the bottom. While a dialog is open it has to sit inside: everything else is
+ *  out of reach then. */
+function showToast(message, { isBad = false, isBusy = false, action = null } = {}) {
+  const el = $("toast");
+  if (el.matches(":popover-open")) el.hidePopover();
+  ([...document.querySelectorAll("dialog[open]")].at(-1) || document.body).append(el);
+  el.className = `toast ${isBad ? "toast-bad" : ""} ${isBusy ? "is-busy" : ""}`;
+  el.setAttribute("role", isBad ? "alert" : "status");
+  el.replaceChildren();
+  el.showPopover();
+
+  // Screen readers announce what changes in a message that is already there.
+  requestAnimationFrame(() => {
+    el.innerHTML = `${isBusy ? icon("sync") : ""}<span>${escapeHtml(message)}</span>${action ? `<button type="button">${escapeHtml(action.label)}</button>` : ""}`;
+    el.querySelector("button")?.addEventListener("click", () => {
+      hideToast();
+      try {
+        action.run();
+      } catch (err) {
+        showError(err);
+      }
+    });
+  });
+  showToast.ms = isBusy ? 0 : isBad || action ? 9000 : 4500;
+  startToastTimer();
+}
+
+function startToastTimer() {
+  clearTimeout(showToast.timer);
+  if (showToast.ms) showToast.timer = setTimeout(hideToast, showToast.ms);
+}
+
+function hideToast() {
+  if ($("toast").matches(":popover-open")) $("toast").hidePopover();
+}
+
+const showError = (err) => showToast(err.message, { isBad: true });
+
+/** Shows what is going on until the work is done. The work replaces the message with its own. */
+async function whileBusy(btn, working, work) {
+  btn.disabled = true;
+  showToast(working, { isBusy: true });
+  // Let the browser show that before the page is busy.
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  try {
+    await work();
+  } catch (err) {
+    showError(err);
+  } finally {
+    btn.disabled = false;
+    if (document.activeElement === document.body) $("main").focus({ preventScroll: true });
+  }
+}
+
+/** Something about a file went wrong. Stays until it is closed or the next file. */
+function showImportNote(text, { needsOtherFile = false } = {}) {
+  $("import-note-text").textContent = text;
+  $("import-note").classList.toggle("hidden", !text);
+  $("import-note-how-btn").classList.toggle("hidden", !needsOtherFile);
+  if (!text) return;
+  hideToast();
+  window.scrollTo({ top: 0 });
+}
+
+/** Asks before something that cannot be undone. */
+function askFirst(title, text, yes) {
+  const dialog = $("confirm-modal");
+  $("confirm-title").textContent = title;
+  $("confirm-text").textContent = text;
+  $("confirm-yes-btn").textContent = yes;
+  dialog.returnValue = "";
+  dialog.showModal();
+  return new Promise((resolve) => {
+    dialog.addEventListener("close", () => resolve(dialog.returnValue === "yes"), { once: true });
+  });
+}
+
+/* ---------- Saving ---------- */
+
+/** Saves and redraws. Claims success only if the browser really stored the change. */
+function commit(successMessage, options) {
+  const saved = saveLedgerToStorage(state.ledger);
+  if (state.ledger.saveError === "conflict") {
+    state.ledger = loadLedgerFromStorage();
+    renderAll();
+    showToast("Your rides changed in another tab, so this change was not saved. Please try again.", { isBad: true });
+    return;
+  }
   renderAll();
+  if (saved) showToast(successMessage, options);
+  else showToast("Not saved. See the warning at the top.", { isBad: true });
 }
 
-function openRideModal(rideId) {
-  const ride = uiState.ledger.rides.find((r) => r.id === rideId);
-  if (!ride) return;
-
-  $("edit-ride-id").value = ride.id;
-  $("modal-title").textContent = `Edit Ride #${ride.id}`;
-  $("modal-raw-provenance").textContent = `Raw Arc tap: ${ride.raw_entry_stop} (${ride.raw_entry_time}) → ${ride.raw_exit_stop || "none"} (${ride.raw_exit_time || "none"})`;
-  $("edit-route").value = ride.route || "";
-  $("edit-direction").value = ride.direction || "";
-  $("edit-entry-stop").value = ride.entry_stop || "";
-  $("edit-exit-stop").value = ride.exit_stop || "";
-  const toDatetimeLocal = (iso) => String(iso || "").trim().replace(" ", "T").slice(0, 19);
-  $("edit-start-time").value = toDatetimeLocal(ride.start_time);
-  $("edit-end-time").value = toDatetimeLocal(ride.end_time);
-  $("edit-note").value = ride.note || "";
-
-  $("ride-modal").showModal();
-}
-
-function bindDropzone(el) {
-  el.addEventListener("click", () => $("file-input").click());
-  el.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" || e.key === " ") {
-      e.preventDefault();
-      $("file-input").click();
-    }
-  });
-  for (const evtName of ["dragenter", "dragover"]) {
-    el.addEventListener(evtName, (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      el.classList.add("drag-active");
-    });
+function renderSaveWarning() {
+  const { saveError, setAside } = state.ledger;
+  let text = "";
+  if (saveError === "storage") {
+    text =
+      "Your rides are not being saved: this browser is out of storage space or blocks it for this page. " +
+      "Open the menu at the top right and save a backup before you close this page.";
+  } else if (saveError === "unreadable") {
+    text =
+      "The rides saved in this browser could not be read. They were left untouched, so nothing new can be saved here.";
+  } else if (setAside) {
+    text =
+      "The rides saved in this browser could not be read. They were set aside, not deleted, and this list starts empty.";
   }
-  for (const evtName of ["dragleave", "drop"]) {
-    el.addEventListener(evtName, (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      el.classList.remove("drag-active");
-    });
-  }
-  el.addEventListener("drop", (e) => {
-    const dtFiles = e.dataTransfer?.files;
-    if (dtFiles?.length) {
-      handleUploadedFiles(dtFiles);
-    }
-  });
+  $("save-warning-text").textContent = text;
+  $("save-warning-banner").classList.toggle("hidden", !text);
 }
 
-/* --- Wire Event Listeners --- */
+let persistenceRequested = false;
 
-bindDropzone($("hero-dropzone"));
-bindDropzone($("compact-dropzone"));
-
-// Allow dropping files anywhere on the window for effortless drag-and-drop
-window.addEventListener("dragover", (e) => e.preventDefault());
-window.addEventListener("drop", (e) => {
-  if (e.target.closest("#hero-dropzone, #compact-dropzone")) return;
-  e.preventDefault();
-  if (e.dataTransfer?.files?.length) {
-    handleUploadedFiles(e.dataTransfer.files);
-  }
-});
-
-$("file-input").addEventListener("change", (e) => {
-  if (e.target.files?.length) {
-    handleUploadedFiles(e.target.files);
-  }
-});
-
-for (const id of ["opt-infer-missing", "opt-auto-pick", "opt-allow-shift"]) {
-  $(id).addEventListener("change", () => syncOptionCheckboxes("hero"));
-}
-for (const id of ["opt-infer-missing-compact", "opt-auto-pick-compact", "opt-allow-shift-compact"]) {
-  $(id).addEventListener("change", () => syncOptionCheckboxes("compact"));
-}
-
-function downloadBackup() {
-  const json = exportBackup(uiState.ledger);
-  const blob = new Blob([json], { type: "application/json;charset=utf-8" });
-  const a = document.createElement("a");
-  const today = new Date().toISOString().slice(0, 10);
-  a.href = URL.createObjectURL(blob);
-  a.download = `arc_transit_backup_${today}.json`;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
-  showToast(`Downloaded backup (${plural(uiState.ledger.rides.length, "ride")}).`);
-}
-
-async function handleRestoreFile(file) {
-  if (!file) return;
+function requestPersistentStorage() {
+  if (persistenceRequested) return;
+  persistenceRequested = true;
   try {
-    const text = await file.text();
-    const restored = restoreBackup(text);
+    navigator.storage?.persist?.().catch?.(() => {});
+  } catch {
+    // Best-effort only; some browsers restrict or omit navigator.storage.
+  }
+}
+
+function ownRideCount() {
+  if (state.ledger.isSampleDataset) return 0;
+  return state.ledger.rides.filter((r) => r.status !== "deleted").length;
+}
+
+/** An empty ledger that may replace the current save. Fill it first, then swap it in. */
+function emptyReplacement() {
+  return { ...createLedger(), revision: state.ledger.revision, saveError: state.ledger.saveError };
+}
+
+/** Starts over at the newest month, for another set of rides. */
+function showNewestMonth() {
+  state.month = null;
+  state.routeFilter = null;
+  state.askKey = null;
+  state.askAt = 0;
+  state.askEach.clear();
+  state.areQuestionsOpen = false;
+}
+
+/* ---------- Timetable ---------- */
+
+/** Gets one of the files that come with this page. */
+async function loadFile(name, what) {
+  const resp = await fetch(`./data/${name}`).catch(() => null);
+  if (!resp?.ok) throw new Error(`${what} did not load. Check your connection and reload the page.`);
+  return resp;
+}
+
+/** Loads the timetable once, however many parts of the page wait for it. */
+function loadTimetable() {
+  loadTimetable.result ??= readTimetable().catch((err) => {
+    loadTimetable.result = null;
+    throw err;
+  });
+  return loadTimetable.result;
+}
+
+async function readTimetable() {
+  const bundle = await (await loadFile("bus_patterns.json", "The ETS timetable")).json();
+  state.patterns = buildPatternsFromBundle(bundle);
+  state.timetable = checkTimetableStatus(bundle);
+  $("gtfs-badge").textContent = timetableDates(" – ") || state.timetable.feedVersion;
+  return state.patterns;
+}
+
+const timetableDates = (between) =>
+  [state.timetable.startDate, state.timetable.endDate].filter(Boolean).map(fullDate).join(between);
+
+/** Says when the month has rides that are older or newer than the timetable. */
+function renderTimetableCaveat() {
+  const { timetable, ledger, rides } = state;
+  const isOutside =
+    timetable && !ledger.isSampleDataset && summarizeTimetableCoverage(rides, timetable).outOfRangeCount > 0;
+  $("timetable-warning-banner").classList.toggle("hidden", !isOutside);
+  $("timetable-warning-banner").textContent = isOutside
+    ? `Routes are looked up in the ETS timetable of ${timetableDates(" to ")}. ` +
+      `If a route was different in ${monthOnly(state.month)}, its name can be missing or wrong.`
+    : "";
+}
+
+/* ---------- Files ---------- */
+
+const isCsv = (f) => /\.csv$/i.test(f.name) || f.type.includes("csv") || f.type === "text/plain" || !f.type;
+
+const howToLook = () =>
+  window.matchMedia("(pointer: coarse)").matches
+    ? "Tap a day to see its rides."
+    : "Click a ride to see or change it.";
+
+function describeImport(res) {
+  const { addedCount: added, upgradedCount: updated, skippedCount: known } = res;
+  const parts = [];
+  if (added) parts.push(`${plural(added, "ride")} added`);
+  if (updated) parts.push(`${plural(updated, "ride")} updated with ${updated === 1 ? "its" : "their"} exit`);
+  if (known) parts.push(`${known} you already had`);
+  return `${parts.join(", ")}.${added ? ` ${howToLook()}` : ""}`;
+}
+
+async function importFiles(fileList) {
+  const backup = [...fileList].find((f) => /\.json$/i.test(f.name));
+  if (backup) {
+    await openBackup(backup);
+    return;
+  }
+  const files = [...fileList].filter(isCsv);
+  showImportNote("");
+  if (files.length === 0) {
+    showImportNote("That is not a CSV file.", { needsOtherFile: true });
+    return;
+  }
+  const isFirst = state.ledger.rides.length === 0;
+  const name = files.length === 1 ? files[0].name : plural(files.length, "file");
+  await whileBusy(isFirst ? $("hero-file-btn") : $("add-file-btn"), `Reading ${name}…`, async () => {
+    try {
+      const patterns = await loadTimetable();
+      const texts = await Promise.all(files.map(async (f) => ({ name: f.name, text: await f.text() })));
+
+      // A visitor's own file replaces the sample, but only once it has been read.
+      const replacesSample = state.ledger.isSampleDataset && !isFirst;
+      const target = replacesSample ? emptyReplacement() : state.ledger;
+      const known = new Set(target.rides.map((r) => r.id));
+      const res = ingestCsvFiles(target, texts, patterns, {
+        inferMissingTaps: $("opt-infer-missing").checked,
+        autoPickFirst: $("opt-auto-pick").checked,
+        allowTimeShift: $("opt-allow-shift").checked,
+        source: "csv_upload",
+        isSample: false,
+      });
+
+      if (res.status === "warning") {
+        showImportNote(
+          `Nothing was added. Every time in this file is an hour ${res.shiftMinutes > 0 ? "later" : "earlier"} than in the rides you already have. ` +
+            "myarc.ca sometimes does this, and adding the file would show each ride twice. Download it again and try once more."
+        );
+        return;
+      }
+      $("parse-output-pre").textContent = res.summaryText;
+      $("toggle-log-btn").classList.remove("hidden");
+      if (res.addedCount + res.upgradedCount + res.skippedCount === 0) {
+        showImportNote(`There are no rides in ${files.length === 1 ? name : "those files"}. Did you pick the right dates on myarc.ca?`);
+        return;
+      }
+
+      state.ledger = target;
+      if (known.size > 0) state.freshIds = new Set(target.rides.map((r) => r.id).filter((id) => !known.has(id)));
+      if (res.addedCount > 0) showNewestMonth();
+      requestPersistentStorage();
+      commit(describeImport(res));
+      if (known.size === 0) window.scrollTo({ top: 0 });
+    } catch (err) {
+      const isOtherFile = err.message.startsWith("This is not an Arc transaction export");
+      const which = files.length === 1 ? name : "One of those files";
+      showImportNote(isOtherFile ? `${which} is not from Arc.` : err.message, { needsOtherFile: isOtherFile });
+    }
+  });
+}
+
+async function readSample() {
+  const [patterns, file] = await Promise.all([
+    loadTimetable(),
+    loadFile("sample_arc_export.csv", "The sample"),
+  ]);
+  const sample = emptyReplacement();
+  ingestCsvFiles(sample, [{ name: "sample_arc_export.csv", text: await file.text() }], patterns, {
+    source: "sample_data",
+    isSample: true,
+  });
+  return sample;
+}
+
+async function showSample() {
+  showImportNote("");
+  await whileBusy($("try-sample-btn"), "Loading the sample…", async () => {
+    state.ledger = await readSample();
+    showNewestMonth();
+    commit(howToLook());
+    window.scrollTo({ top: 0 });
+  });
+}
+
+function showHow() {
+  $("how-body").replaceChildren($("how-list").cloneNode(true));
+  $("how-body").firstElementChild.removeAttribute("id");
+  $("how-modal").showModal();
+}
+
+/* ---------- Backup ---------- */
+
+function download(blob, name) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
+
+function saveBackup() {
+  const json = exportBackup(state.ledger);
+  const name = `arc_transit_backup_${todayInEdmonton()}.json`;
+  download(new Blob([json], { type: "application/json;charset=utf-8" }), name);
+  showToast(`Saved ${name}.`);
+}
+
+async function openBackup(file) {
+  showImportNote("");
+  try {
+    const restored = restoreBackup(await file.text());
     const own = ownRideCount();
     if (
       own > 0 &&
-      !window.confirm(
-        `Replace your ${plural(own, "saved ride")} with ${plural(restored.rides.length, "ride")} from this backup?`
-      )
+      !(await askFirst(
+        own === 1 ? "Replace your ride?" : `Replace your ${own} rides?`,
+        `The backup holds ${plural(restored.rides.length, "ride")}. They take the place of the rides in this browser.`,
+        "Replace my rides"
+      ))
     ) {
       return;
     }
-    uiState.ledger = {
-      ...restored,
-      revision: uiState.ledger.revision,
-      saveError: uiState.ledger.saveError,
-    };
-    if (uiState.patterns.length > 0) {
-      refreshQueueAnalysis(uiState.ledger, uiState.patterns);
-    }
-    uiState.selectedMonth = null;
-    uiState.routeFilter = null;
-    $("shift-warning-banner").classList.add("hidden");
-    if (!uiState.ledger.isSampleDataset) {
-      requestPersistentStorage();
-    }
-    commit(`Restored ${plural(uiState.ledger.rides.length, "ride")} from backup.`);
+    const { revision, saveError } = state.ledger;
+    state.ledger = { ...restored, revision, saveError };
+    if (state.patterns.length > 0) refreshQueueAnalysis(state.ledger, state.patterns);
+    showNewestMonth();
+    if (!state.ledger.isSampleDataset) requestPersistentStorage();
+    commit(`${plural(state.ledger.rides.length, "ride")} restored from the backup.`);
+    window.scrollTo({ top: 0 });
   } catch (err) {
-    showToast(err.message || "Could not restore backup file.");
-  } finally {
-    $("restore-file-input").value = "";
+    showImportNote(err.message);
   }
 }
 
-$("try-sample-btn").addEventListener("click", () => loadSampleDataset());
-$("reload-sample-btn").addEventListener("click", () => loadSampleDataset());
-$("backup-btn").addEventListener("click", () => downloadBackup());
-$("restore-btn").addEventListener("click", () => $("restore-file-input").click());
-$("hero-restore-btn").addEventListener("click", () => $("restore-file-input").click());
-$("restore-file-input").addEventListener("change", (e) => {
-  if (e.target.files?.[0]) {
-    handleRestoreFile(e.target.files[0]);
-  }
-});
-
-$("toggle-import-opts-btn").addEventListener("click", () => {
-  const drawer = $("compact-options-drawer");
-  const open = drawer.classList.toggle("hidden") === false;
-  $("toggle-import-opts-btn").setAttribute("aria-expanded", String(open));
-});
-
-$("toggle-log-btn").addEventListener("click", () => {
-  if (!uiState.hasParseLog) return;
-  $("parse-output-box").classList.toggle("hidden");
-});
-
-$("close-output-btn").addEventListener("click", () => {
-  $("parse-output-box").classList.add("hidden");
-});
-
-$("clear-data-btn").addEventListener("click", () => {
+async function deleteEverything() {
   const own = ownRideCount();
   if (
     own > 0 &&
-    !window.confirm(`Delete all ${plural(own, "ride")} saved in this browser? This cannot be undone.`)
+    !(await askFirst(
+      `Delete ${plural(own, "ride")}?`,
+      "They exist only in this browser. Without a backup they cannot be brought back.",
+      "Delete them"
+    ))
   ) {
     return;
   }
-  const cleared = clearLedgerStorage(uiState.ledger);
-  uiState.selectedMonth = null;
-  uiState.routeFilter = null;
-  uiState.hasParseLog = false;
-  $("parse-output-box").classList.add("hidden");
+  const cleared = clearLedgerStorage(state.ledger);
   $("toggle-log-btn").classList.add("hidden");
-  $("shift-warning-banner").classList.add("hidden");
-  renderAll();
-  showToast(cleared ? "Cleared browser ride data." : "This browser refused to clear its saved data.");
-});
+  startOver();
+  if (cleared) showToast("All rides are deleted.");
+  else showToast("This browser refused to delete its saved rides.", { isBad: true });
+}
 
-/** Throws an Error written for the user when the action makes no sense for this ride. */
-function runRideAction(action, rideId, actionEl) {
-  const { ledger, patterns } = uiState;
-  if (action === "pick-route") {
-    const rt = actionEl.getAttribute("data-route");
-    const dr = actionEl.getAttribute("data-dir");
-    disambiguateRide(ledger, rideId, rt, dr, patterns);
-    commit(`Confirmed ${rt} (${dr}).`);
-  } else if (action === "apply-suggestion") {
-    const updated = applyExitSuggestion(ledger, rideId, patterns);
-    if (updated) {
-      commit(`Applied ${updated.route} (${updated.direction}) → ${updated.exit_stop}.`);
-    }
-  } else if (action === "edit-ride") {
-    openRideModal(rideId);
-  } else if (action === "delete-ride") {
-    softDeleteRide(ledger, rideId, "Deleted from review queue", patterns);
-    commit("Phantom tap deleted (protected across re-uploads).");
-  } else if (action === "restore-ride") {
-    restoreRide(ledger, rideId, patterns);
-    commit("Ride restored.");
+function leaveSample() {
+  clearLedgerStorage(state.ledger);
+  startOver();
+}
+
+/** Back to the first screen. The new object keeps an earlier Undo from reaching the next rides. */
+function startOver() {
+  state.ledger = { ...state.ledger };
+  hideToast();
+  showNewestMonth();
+  showImportNote("");
+  renderAll();
+  window.scrollTo({ top: 0 });
+  $("main").focus({ preventScroll: true });
+}
+
+/* ---------- First visit ---------- */
+
+const PREVIEW_MONTH = [2026, 10];
+
+/** The sample month on the first screen is drawn by the same code as a real one. */
+async function renderPreview() {
+  const [year, month] = PREVIEW_MONTH;
+  const draw = (rides) => {
+    state.preview = buildMonthCalendarPayloadFromRides(rides, year, month);
+    $("preview-title").textContent = monthName(state.preview.month_key);
+    $("preview-grid").innerHTML = calendarHtml(state.preview, { isPreview: true });
+  };
+  if (state.preview) return;
+  draw([]);
+  draw((await readSample()).rides);
+}
+
+/* ---------- Whole page ---------- */
+
+function renderAll() {
+  const { ledger } = state;
+  const hasRides = ledger.rides.length > 0;
+  const isSample = ledger.isSampleDataset;
+  $("landing-panel").classList.toggle("hidden", hasRides);
+  $("workspace-section").classList.toggle("hidden", !hasRides);
+  for (const el of document.querySelectorAll(".with-rides")) el.classList.toggle("hidden", !hasRides);
+  for (const el of document.querySelectorAll(".own-only")) el.classList.toggle("hidden", isSample);
+  for (const el of document.querySelectorAll(".sample-only")) el.classList.toggle("hidden", !isSample);
+  $("topbar-note").textContent = isSample ? "Made-up sample rides" : "Saved in this browser only";
+  $("add-file-btn").querySelector(".btn-label").textContent = isSample ? "Use my file" : "Add a file";
+  renderSaveWarning();
+
+  if (!hasRides) {
+    document.title = "Arc Transit Portal: your Edmonton bus and train rides on a calendar";
+    history.replaceState(null, "", location.pathname);
+    renderPreview().catch(showError);
+    return;
+  }
+  state.month ||= newestMonth();
+  state.questions = listQuestions();
+  pickQuestion();
+  renderMonth();
+  renderQueue();
+  if ($("ride-modal").open) openRide(openedRide.id);
+}
+
+const newestMonth = () =>
+  listMonths(state.ledger)[0]?.month || state.ledger.rides[0].start_time.slice(0, 7);
+
+/** Reloading the page keeps the month and view, except that the newest month needs no address. */
+function rememberPlace() {
+  const month = state.month === newestMonth() ? "" : state.month;
+  const view = state.view === "calendar" ? "" : `/${state.view}`;
+  history.replaceState(null, "", month || view ? `#${month}${view}` : location.pathname);
+}
+
+/* ---------- Month ---------- */
+
+function renderMonthPicker() {
+  const months = listMonths(state.ledger);
+  const known = new Map(months.map((m) => [m.month, m.total_rides]));
+  if (!known.has(state.month)) known.set(state.month, 0);
+  $("month-select").innerHTML = [...known]
+    .sort(([a], [b]) => b.localeCompare(a))
+    .map(
+      ([month, rides]) =>
+        `<option value="${escapeHtml(month)}" ${month === state.month ? "selected" : ""}>${monthName(month)} (${plural(rides, "ride")})</option>`
+    )
+    .join("");
+
+  const name = monthName(state.month);
+  $("cal-month-title").textContent = name;
+  $("save-heading").textContent = `Download ${monthOnly(state.month)}`;
+  document.title = `${name} · Arc Transit Portal`;
+
+  const newest = newestMonth();
+  $("prev-month-btn").disabled = state.month <= (months.at(-1)?.month || state.month);
+  $("next-month-btn").disabled = state.month >= newest;
+  $("this-month-btn").classList.toggle("hidden", state.month === newest);
+  $("this-month-btn").textContent = `Back to ${monthOnly(newest)}`;
+}
+
+function showMonth(month) {
+  state.month = month;
+  renderMonth();
+  markAsked();
+}
+
+function shiftMonth(step) {
+  const [y, m] = state.month.split("-").map(Number);
+  showMonth(new Date(Date.UTC(y, m - 1 + step, 15)).toISOString().slice(0, 7));
+}
+
+const isShown = (r) => !state.routeFilter || routeKey(r) === state.routeFilter;
+
+/** The rides of a list by day, in the order of the list. */
+function byDay(rides) {
+  const days = new Map();
+  for (const r of rides) {
+    const day = r.start_time.slice(0, 10);
+    days.set(day, [...(days.get(day) || []), r]);
+  }
+  return [...days];
+}
+
+function renderMonth() {
+  const [year, month] = state.month.split("-").map(Number);
+  state.calendar = buildMonthCalendarPayloadFromRides(state.ledger.rides, year, month);
+  state.colors = new Map(state.calendar.legend.map((item) => [routeKey(item), item.color]));
+  state.rides = listRidesForMonth(state.ledger, state.month);
+  renderMonthPicker();
+  renderStats();
+  renderCalendar();
+  renderRoutes();
+  renderList();
+  renderText();
+  renderTimetableCaveat();
+  if ($("day-modal").open) renderDay($("day-modal").dataset.date);
+  rememberPlace();
+}
+
+function renderStats() {
+  const rides = state.rides;
+  const shown = rides.filter(isShown);
+  const total = totalText(shown);
+  const count = state.routeFilter
+    ? `${shown.length} of ${plural(rides.length, "ride")}`
+    : `${plural(rides.length, "ride")}<span class="wide-only"> on ${plural(byDay(rides).length, "day")}</span>`;
+  $("cal-month-stats").innerHTML = rides.length
+    ? `${count}${total ? `, ${total} on board` : ""}`
+    : "No rides this month";
+
+  const [route, direction] = (state.routeFilter || "").split("||");
+  const chip = $("filter-chip");
+  chip.classList.toggle("hidden", !state.routeFilter);
+  chip.innerHTML = `${badge({ route, direction })}<span>${escapeHtml(hasRoute({ route }) ? directionText({ direction }) : "Not known yet")}</span>${icon("close")}`;
+  chip.setAttribute("aria-label", `Showing only ${routeText({ route, direction })}. Show all routes`);
+}
+
+/* ---------- Calendar ---------- */
+
+function chipHtml(r, { isPreview = false, order = 0 } = {}) {
+  const [route, more] = !hasRoute(r)
+    ? ["?", ""]
+    : [shortRoute(r.route), r.route.slice(shortRoute(r.route).length)];
+  const classes = [
+    "chip",
+    hasRoute(r) ? "" : "chip-unknown",
+    isShown(r) ? "" : "is-dim",
+    state.freshIds.has(r.id) ? "is-new" : "",
+  ];
+  const inside = `<span>${escapeHtml(route)}<span class="chip-more">${escapeHtml(more)}</span></span><span class="chip-time">${escapeHtml(r.time_label)}</span>`;
+  const attributes = `class="${classes.filter(Boolean).join(" ")}" style="${fill(r)};--order:${order}" data-ride-id="${escapeHtml(r.id)}"`;
+  if (isPreview) return `<span ${attributes}>${inside}</span>`;
+  const label = `${routeText(r)}, ${rideTimes(r)}, ${r.entry_stop} to ${r.exit_stop || "an unknown stop"}`;
+  return `<button type="button" tabindex="-1" ${attributes} data-action="open-ride" data-key="${escapeHtml(routeKey(r))}" aria-label="${escapeHtml(label)}">${inside}</button>`;
+}
+
+function calendarHtml({ weeks, days, month_key: month }, { isPreview = false } = {}) {
+  const today = todayInEdmonton();
+  const firstColumn = weeks[0].findIndex(Boolean) + 1;
+  let order = 0;
+  return weeks
+    .flat()
+    .filter(Boolean)
+    .map((day) => {
+      const date = `${month}-${String(day).padStart(2, "0")}`;
+      const rides = days[day] || [];
+      const kind = rides.length ? "day-ridden" : date > today ? "day-ahead" : "day-rest";
+      const opener =
+        rides.length && !isPreview
+          ? `<button type="button" class="cover day-open" tabindex="-1" data-action="open-day" data-date="${date}" aria-label="${longDay(date)}, ${plural(rides.length, "ride")}"></button>`
+          : "";
+      const chips = rides.map((r) => chipHtml(r, { isPreview, order: order++ })).join("");
+      return `
+        <li class="day ${kind} ${date === today ? "day-today" : ""}" ${day === 1 ? `style="grid-column-start:${firstColumn}"` : ""}>
+          ${opener}
+          <time class="day-num" datetime="${date}">${day}</time>
+          ${rides.length ? `<div class="day-rides">${chips}</div>` : ""}
+        </li>`;
+    })
+    .join("");
+}
+
+function renderCalendar() {
+  const grid = $("calendar-grid");
+  grid.style.setProperty("--weeks", state.calendar.weeks.length);
+  redraw(grid, calendarHtml(state.calendar));
+
+  // One stop for the Tab key; the arrow keys move between days from there.
+  const openers = [...grid.querySelectorAll(".day-open")];
+  const start = openers.find((b) => b === document.activeElement || b.dataset.date === todayInEdmonton());
+  if (openers.length) (start || openers.at(-1)).tabIndex = 0;
+
+  if (state.freshIds.size) {
+    state.freshIds = new Set();
+    const calm = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const first = grid.querySelector(".is-new");
+    first?.scrollIntoView({ block: "center", behavior: calm ? "auto" : "smooth" });
   }
 }
 
-document.addEventListener("click", (e) => {
-  const filterBtn = e.target.closest("[data-filter-key]");
-  if (filterBtn) {
-    const key = filterBtn.getAttribute("data-filter-key");
-    uiState.routeFilter = uiState.routeFilter === key ? null : key;
-    renderSelectedMonth();
+function moveToDay(e) {
+  const step = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -7, ArrowDown: 7 }[e.key];
+  const from = e.target.closest(".day-open");
+  if (!step || !from) return;
+  e.preventDefault();
+  const goal = shiftDate(from.dataset.date, step);
+  const openers = [...$("calendar-grid").querySelectorAll(".day-open")];
+  const to =
+    step > 0
+      ? openers.find((b) => b.dataset.date >= goal)
+      : openers.findLast((b) => b.dataset.date <= goal);
+  if (!to) return;
+  from.tabIndex = -1;
+  to.tabIndex = 0;
+  to.focus();
+}
+
+function dimOtherRoutes(key) {
+  for (const chip of $("calendar-grid").querySelectorAll(".chip")) {
+    chip.classList.toggle("is-dim", Boolean(key) && chip.dataset.key !== key);
+  }
+}
+
+/* The ride card that appears beside a bar under the mouse. */
+
+function showTip(chip) {
+  const ride = findRide(Number(chip.dataset.rideId));
+  if (!ride) return;
+  const tip = $("ride-tip");
+  tip.style.cssText = fill(ride);
+  tip.innerHTML = rideCardHtml(ride);
+  tip.classList.remove("hidden");
+
+  const bar = chip.getBoundingClientRect();
+  const box = tip.getBoundingClientRect();
+  const gap = 8;
+  const above = bar.top - box.height - gap;
+  const x = Math.min(Math.max(12, bar.left), document.documentElement.clientWidth - box.width - 12);
+  const y = above >= 8 ? above : bar.bottom + gap;
+  tip.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
+}
+
+const hideTip = () => $("ride-tip").classList.add("hidden");
+
+/* ---------- Routes beside the calendar ---------- */
+
+function renderRoutes() {
+  const counts = new Map(); // per direction, and per route
+  for (const r of state.rides) {
+    for (const key of [routeKey(r), r.route || NO_ROUTE]) counts.set(key, (counts.get(key) || 0) + 1);
+  }
+  const rows = state.calendar.legend
+    .map((item) => ({ ...item, key: routeKey(item), rides: counts.get(routeKey(item)) || 0 }))
+    .sort(
+      (a, b) =>
+        hasRoute(b) - hasRoute(a) || // rides without a route come last
+        counts.get(b.route) - counts.get(a.route) ||
+        a.route.localeCompare(b.route) || // both directions of a route stay together
+        b.rides - a.rides ||
+        a.label.localeCompare(b.label)
+    );
+  const most = Math.max(1, ...rows.map((item) => item.rides));
+
+  const html = rows
+    .map(
+      (item) => `
+        <button type="button" class="route-row" style="${fill(item)};--share:${Math.round((item.rides / most) * 100)}%"
+          data-action="filter-route" data-key="${escapeHtml(item.key)}" aria-pressed="${state.routeFilter === item.key}"
+          aria-label="${escapeHtml(`${routeText(item)}, ${plural(item.rides, "ride")}`)}">
+          ${badge(item)}<span>${escapeHtml(hasRoute(item) ? directionText(item) : "Not known yet")}</span><span class="route-count">${item.rides}</span>
+        </button>`
+    )
+    .join("");
+  redraw($("calendar-legend"), html);
+  $("shade-hint").classList.toggle("hidden", !rows.some((item, i) => item.route === rows[i + 1]?.route));
+  $("routes-panel").classList.toggle("hidden", rows.length === 0);
+}
+
+function setRouteFilter(key) {
+  state.routeFilter = key;
+  dimOtherRoutes(key);
+  renderStats();
+  renderRoutes();
+  renderList();
+  renderText();
+}
+
+/* ---------- The month as a list and as text ---------- */
+
+const STATUS_FLAGS = {
+  needs_disambiguation: "Which route?",
+  needs_review: "Check this",
+  incomplete: "No exit tap",
+};
+
+function tripHtml(r) {
+  const isGone = r.status === "deleted";
+  const what = escapeHtml(`${routeText(r)}, ${plainDay(r.start_time)}, ${clock(r.start_time)}`);
+  const flag = isGone ? "Deleted" : STATUS_FLAGS[r.status] || (r.is_guessed ? "Guessed" : "");
+  const button = isGone
+    ? `<button type="button" class="btn" data-action="restore-ride" data-ride-id="${escapeHtml(r.id)}" aria-label="Restore ${what}">Restore</button>`
+    : `<button type="button" class="cover" data-action="open-ride" data-ride-id="${escapeHtml(r.id)}" aria-label="Change ${what}"></button>`;
+  const exit = r.exit_stop ? stopText(r.exit_stop) : "not recorded";
+  return `
+    <li class="trip ${isGone ? "trip-gone" : ""}">
+      <span class="trip-time">${clock(r.start_time)}${r.end_time ? `<span> – ${clock(r.end_time)}</span>` : ""}</span>
+      ${badge(r)}
+      <div class="trip-where">
+        <strong>${escapeHtml(hasRoute(r) ? directionText(r) || r.route : routeText(r))}</strong>
+        ${flag ? `<span class="trip-flag ${STATUS_FLAGS[r.status] ? "trip-flag-ask" : ""}">${flag}</span>` : ""}
+        <p>${escapeHtml(stopText(r.entry_stop))} <span>→ ${escapeHtml(exit)}</span></p>
+        ${r.note ? `<p>Note: ${escapeHtml(r.note)}</p>` : ""}
+      </div>
+      <span class="trip-long">${lengthText(r.duration_seconds)}</span>
+      ${button}
+    </li>`;
+}
+
+function renderList() {
+  const includeDeleted = $("show-deleted-toggle").checked;
+  const shown = listRidesForMonth(state.ledger, state.month, { includeDeleted }).filter(isShown).reverse();
+  $("table-count-label").textContent = `${plural(shown.length, "ride")}, newest first`;
+  const html = byDay(shown)
+    .map(([day, rides]) => {
+      const total = totalText(rides.filter((r) => r.status !== "deleted"));
+      return `
+        <li class="trip-day">
+          <h3>${longDay(day)}${total ? ` <span>${total}</span>` : ""}</h3>
+          <ol>${rides.map(tripHtml).join("")}</ol>
+        </li>`;
+    })
+    .join("");
+  redraw($("rides-list"), html || `<li class="empty">No rides this month.</li>`);
+}
+
+function renderText() {
+  const line = (r) =>
+    `${rideTimes(r)}: ${routeText(r)}, ${r.entry_stop} to ${r.exit_stop || "an unknown stop"}${r.note ? ` (${r.note})` : ""}`;
+  const rides = state.rides.filter(isShown).sort((a, b) => a.start_time.localeCompare(b.start_time));
+  $("plain-text-output").textContent =
+    byDay(rides)
+      .map(([day, items]) => [longDay(day), ...items.map(line)].join("\n"))
+      .join("\n\n") || "No rides this month.";
+}
+
+/* ---------- One day ---------- */
+
+function renderDay(date) {
+  const day = state.calendar.days[Number(date.slice(8))] || [];
+  const rides = day.map((r) => findRide(r.id)).filter(Boolean);
+  const dialog = $("day-modal");
+  if (!rides.length || !date.startsWith(state.calendar.month_key)) {
+    dialog.close();
     return;
   }
+  dialog.dataset.date = date;
+  $("day-title").textContent = longDay(date);
+  $("day-summary").textContent = [plural(rides.length, "ride"), totalText(rides)].filter(Boolean).join(", ");
+  const html = rides
+    .map(
+      (r) => `
+        <li class="day-ride" style="${fill(r)}">
+          ${rideCardHtml(r)}
+          <button type="button" class="cover" data-action="open-ride" data-ride-id="${escapeHtml(r.id)}" aria-label="${escapeHtml(`Change ${routeText(r)}, ${rideTimes(r)}`)}"></button>
+        </li>`
+    )
+    .join("");
+  redraw($("day-list"), html);
+  if (!dialog.open) dialog.showModal();
+}
 
-  const actionEl = e.target.closest("[data-action]");
-  if (!actionEl) return;
-  const action = actionEl.getAttribute("data-action");
-  const rideId = Number(actionEl.getAttribute("data-ride-id"));
+/* ---------- Questions ---------- */
 
+const WAITING = ["needs_disambiguation", "needs_review", "incomplete"];
+const isWaiting = (r) => WAITING.includes(r.status);
+
+/** The ride with this id: one that is loaded, or one of the example on the first screen. */
+function findRide(id) {
+  const { ledger, preview } = state;
+  const rides = ledger.rides.length ? ledger.rides : Object.values(preview?.days || {}).flat();
+  return rides.find((r) => r.id === id);
+}
+
+// Names that a card reader without a location sends instead of a stop.
+const isPlaceholder = (stop) => !stop || /default location|^unknown/i.test(stop);
+
+/** What to ask about a ride, and what kind of answer that needs. */
+const QUESTIONS = {
+  multiple_routes: () => ({ title: "Which route was it?", needs: "pick" }),
+  no_matching_route: () => ({
+    title: "Which route was it?",
+    detail: "The timetable has no route between these stops.",
+    needs: "route",
+  }),
+  missing_exit_tap: () => ({ title: "Where did you get off?", needs: "exit" }),
+  missing_tap_fare: () => ({
+    title: "Where did you get off?",
+    detail: "Arc recorded a missing tap for this ride.",
+    needs: "exit",
+  }),
+  suspicious_stop: (r) => ({
+    title: isPlaceholder(r.entry_stop) ? "Where did you get on?" : "Where did you get off?",
+    detail: "The card reader sent a placeholder name instead of the stop.",
+    needs: isPlaceholder(r.entry_stop) ? "entry" : "exit",
+  }),
+  same_entry_exit: () => ({
+    title: "Was this a ride?",
+    detail: "You tapped on and off at the same stop.",
+    needs: "ride",
+  }),
+  unusual_duration: (r) => ({
+    title: "Are the times right?",
+    detail:
+      r.duration_seconds > 0
+        ? `This ride would have taken ${lengthText(r.duration_seconds)}.`
+        : "The exit tap is earlier than the entry tap.",
+    needs: "times",
+  }),
+};
+
+const questionFor = (r) =>
+  Object.hasOwn(QUESTIONS, r.review_reason)
+    ? QUESTIONS[r.review_reason](r)
+    : { title: "Which route was it?", needs: "route" };
+
+/** Rides between the same stops that could have been the same routes are asked about together. */
+function shareKey(r) {
+  const routes = (r.candidate_routes || []).map(routeKey).sort();
+  return JSON.stringify([normalizeStopName(r.entry_stop), normalizeStopName(r.exit_stop), ...routes]);
+}
+
+/** What to ask, in order: [{ key, rides }]. Most questions are about one ride. */
+function listQuestions() {
+  const questions = new Map();
+  for (const r of listQueueRides(state.ledger)) {
+    const isShared = r.review_reason === "multiple_routes" && !state.askEach.has(shareKey(r));
+    const key = isShared ? shareKey(r) : String(r.id);
+    questions.set(key, [...(questions.get(key) || []), r]);
+  }
+  return [...questions].map(([key, rides]) => ({ key, rides }));
+}
+
+function optionHtml(ride, { action, name, why, route = null, direction = null }) {
+  const mark = route ? badge({ route, direction }) : "";
+  return `
+    <button type="button" class="option" data-action="${action}" data-ride-id="${escapeHtml(ride.id)}" data-route="${escapeHtml(route)}" data-direction="${escapeHtml(direction)}">
+      ${mark}<span class="option-name">${escapeHtml(name)}</span>${why ? `<span class="option-why">${escapeHtml(why)}</span>` : ""}
+    </button>`;
+}
+
+function routeOptionHtml(ride, c) {
+  const times = (n) => (n === 1 ? "once" : `${n} times`);
+  const elsewhere = Number(/(\d+)× overall/.exec(c.reason || "")?.[1]) || 0;
+  let why = "Runs between these stops";
+  if (c.history_count) why = `You took it here ${times(c.history_count)}`;
+  else if (elsewhere) why = `${capital(times(elsewhere))} from other stops`;
+  return optionHtml(ride, {
+    action: "pick-route",
+    route: c.route,
+    direction: c.direction,
+    name: nameText(c.direction),
+    why,
+  });
+}
+
+/** The likely answers as buttons, best one first. */
+function optionsHtml(r, needs) {
+  if (needs === "pick") return (r.candidate_routes || []).map((c) => routeOptionHtml(r, c)).join("");
+  if (needs === "times") return optionHtml(r, { action: "confirm-ride", name: "Yes, they are right" });
+  if (needs === "ride") return optionHtml(r, { action: "delete-ride", name: "No, leave it out" });
+  const exit = needs === "exit" && r.suggested_exit;
+  if (!exit) return "";
+  return optionHtml(r, {
+    action: "accept-exit",
+    route: exit.route,
+    direction: exit.direction,
+    name: stopText(exit.exit_stop),
+    why: `Your usual ride from here, about ${lengthText(exit.duration_seconds)}`,
+  });
+}
+
+/** One field for what is missing, with the names from the timetable to pick from. */
+function fieldHtml(r, needs, place, isFolded) {
+  if (needs === "times") return "";
+  const list = `${place}-names`;
+  const input = (label, hint = "") =>
+    `<label class="field">${label}<input name="answer" type="text" list="${list}" autocomplete="off" placeholder="${hint}" /></label>`;
+  const stop = { entry: "Got on at", exit: "Got off at", ride: "Yes, and I got off at" };
+  const isStop = needs in stop;
+  const time =
+    isStop && needs !== "entry" && !r.end_time
+      ? `<label class="field field-clock">Time<input name="clock" type="text" inputmode="numeric" autocomplete="off" placeholder="Optional" /></label>`
+      : "";
+  return `
+    <form class="ask-form ${isFolded ? "hidden" : ""}" data-ride-id="${escapeHtml(r.id)}" data-needs="${isStop ? (needs === "entry" ? "entry" : "exit") : "route"}" novalidate>
+      ${isStop ? input(stop[needs]) : input("Route", "4 Capilano")}
+      ${time}
+      <button type="submit" class="btn">Save</button>
+      <p class="field-error" role="alert"></p>
+      <datalist id="${list}"></datalist>
+    </form>`;
+}
+
+const linkHtml = (r, action, text, kind = "") =>
+  `<button type="button" class="link ${kind}" data-action="${action}" data-ride-id="${escapeHtml(r.id)}">${text}</button>`;
+
+function askHtml(rides, place) {
+  const [r] = rides;
+  const isShared = rides.length > 1;
+  const { detail, needs } = questionFor(r);
+  const options = optionsHtml(r, needs);
+  // Where the likely answers are listed, the field for any other one waits behind a link.
+  const other = options && { pick: "Another route", exit: "Another stop" }[needs];
+  const details = needs === "times" ? "Change the times" : "More details";
+  const when = isShared ? `${plural(rides.length, "ride")}, ${spanText(rides)}` : rideWhen(r);
+  return `
+    ${detail ? `<p>${escapeHtml(detail)}</p>` : ""}
+    ${legHtml(r)}
+    ${place === "card" ? `<p>${escapeHtml(when)}</p>` : ""}
+    ${options ? `<div class="options">${options}</div>` : ""}
+    ${fieldHtml(r, needs, place, Boolean(other))}
+    <footer>
+      ${other ? linkHtml(r, "type-answer", other) : linkHtml(r, "ride-details", details)}
+      ${isShared ? linkHtml(r, "ask-each", "Ask one by one", "push") : needs === "ride" ? "" : linkHtml(r, "delete-ride", "Not a ride", "link-bad push")}
+    </footer>`;
+}
+
+/** "Sep 3 to Nov 14", or one day. */
+function spanText(rides) {
+  const days = rides.map((r) => r.start_time).sort();
+  return [...new Set([days[0], days.at(-1)].map(plainDay))].join(" to ");
+}
+
+/** Keeps the card on the same question. Once that is answered, the next one takes its place. */
+function pickQuestion() {
+  const { questions } = state;
+  const at = questions.findIndex((q) => q.key === state.askKey);
+  const isNext = at < 0 && state.askKey !== null;
+  state.askAt = Math.max(0, Math.min(at < 0 ? state.askAt : at, questions.length - 1));
+  state.askKey = questions[state.askAt]?.key ?? null;
+  if (isNext) state.askedAt = performance.now();
+}
+
+function queueText() {
+  const { questions } = state;
+  const rides = questions.reduce((sum, q) => sum + q.rides.length, 0);
+  if (questions.length < rides) return `${plural(questions.length, "question")} about ${rides} rides`;
+  return rides === 1 ? "1 ride needs your answer" : `${rides} rides need your answer`;
+}
+
+function renderQueue() {
+  const { questions, askAt } = state;
+  const card = $("queue-list");
+  const hadFocus = card.contains(document.activeElement);
+  const isOpen = state.areQuestionsOpen && questions.length > 0;
+  state.areQuestionsOpen = isOpen;
+
+  $("queue-bar").classList.toggle("hidden", questions.length === 0);
+  $("queue-heading").textContent = queueText();
+  $("queue-toggle-btn").textContent = isOpen ? "Close" : "Answer";
+  $("queue-toggle-btn").setAttribute("aria-expanded", String(isOpen));
+  $("queue-section").classList.toggle("hidden", !isOpen);
+
+  const rides = isOpen ? questions[askAt].rides : null;
+  const arrow = (step, name, label) => `
+      <button type="button" class="btn btn-quiet btn-icon" data-action="show-question" data-step="${step}"
+        aria-label="${label}, ${askAt + 1 + step} of ${questions.length}" ${questions[askAt + step] ? "" : "disabled"}>${icon(name)}</button>`;
+  const html = rides
+    ? `
+    <article class="ask" tabindex="-1" aria-label="${escapeHtml(questionFor(rides[0]).title)}">
+      ${questions.length > 1 ? `<div class="pager"><span>${askAt + 1} of ${questions.length}</span>${arrow(-1, "prev", "Previous question")}${arrow(1, "next", "Next question")}</div>` : ""}
+      <h4>${escapeHtml(questionFor(rides[0]).title)}</h4>
+      ${askHtml(rides, "card")}
+    </article>`
+    : "";
+  if (card.dataset.html !== html) {
+    card.dataset.html = html; // what somebody is typing stays, unless the question changed
+    card.innerHTML = html;
+    if (hadFocus) (card.querySelector(".ask") || $("main")).focus({ preventScroll: true });
+    fillNames(card);
+  }
+  markAsked();
+}
+
+const isOnCard = (el) => $("queue-list").contains(el);
+
+/** The rides that a button or form is about: on the card, all that share the question. */
+const ridesOf = (el) =>
+  isOnCard(el) ? state.questions[state.askAt].rides : [findRide(Number(el.dataset.rideId))];
+
+/** Outlines the bars that the card asks about. */
+function markAsked() {
+  const asked = state.areQuestionsOpen ? state.questions[state.askAt].rides.map((r) => r.id) : [];
+  for (const chip of $("calendar-grid").querySelectorAll(".chip")) {
+    chip.classList.toggle("is-asked", asked.includes(Number(chip.dataset.rideId)));
+  }
+}
+
+/** Going through the questions takes the calendar along to a month they are about. */
+function followQuestion() {
+  const months = state.areQuestionsOpen
+    ? state.questions[state.askAt].rides.map((r) => r.start_time.slice(0, 7))
+    : [];
+  if (months.length && !months.includes(state.month)) showMonth(months[0]);
+}
+
+function showQuestion(step) {
+  state.askAt += step;
+  state.askKey = state.questions[state.askAt].key;
+  renderQueue();
+  followQuestion();
+}
+
+/* ---------- Answers ---------- */
+
+/** Stops where a ride can have begun or ended, and every route of its kind. While the timetable is
+ *  missing, the names of the month on screen. */
+function choicesFor(ride) {
+  const isLrt = ride.service_type ? ride.service_type === "ETS LRT" : null;
+  const fitting = state.patterns.filter((p) => isLrt === null || p.isLrt === isLrt);
+  const routes = new Map(fitting.map((p) => [routeKey(p), { route: p.route, direction: p.direction }]));
+  const found = {
+    entry_stops: linkedStops(ride.exit_stop, fitting, { before: true }),
+    exit_stops: linkedStops(ride.entry_stop, fitting),
+    routes: [...routes.values()],
+  };
+  if (!found.entry_stops.length) found.entry_stops = [...new Set(state.rides.map((r) => r.entry_stop))];
+  if (!found.exit_stops.length) found.exit_stops = [...new Set(state.rides.map((r) => r.exit_stop))];
+  if (!found.routes.length) found.routes = state.calendar.legend.filter(hasRoute);
+  return found;
+}
+
+const datalist = (names) =>
+  names
+    .filter(Boolean)
+    .map((name) => `<option value="${escapeHtml(name)}"></option>`)
+    .join("");
+
+/** Fills the suggestions for the field of a question that is on screen. */
+function fillNames(container) {
+  const form = container.querySelector(".ask-form:not(.hidden)");
+  if (!form) return;
+  const names = choicesFor(findRide(Number(form.dataset.rideId)));
+  const { needs } = form.dataset;
+  form.querySelector("datalist").innerHTML = datalist(
+    needs === "route" ? names.routes.map(routeText) : needs === "entry" ? names.entry_stops : names.exit_stops
+  );
+}
+
+const isSame = (a, b) => a.trim().toLowerCase() === b.trim().toLowerCase();
+
+/** A known spelling of the stop if there is one, otherwise what was typed. */
+function readStop(text, known) {
+  const ridden = state.rides.flatMap((r) => [r.entry_stop, r.exit_stop]).filter(Boolean);
+  return [...known, ...ridden].find((stop) => isSame(stop, text)) || text.trim();
+}
+
+/** "4 Capilano", "capital century park" or just "4" when it only goes one way. */
+function readRoute(text, known) {
+  const typed = text.trim();
+  if (!typed) throw new Error("Type the route, for example 4 Capilano.");
+  const namesOf = (r) => [r.route, shortRoute(r.route)];
+  const exact = known.find((r) =>
+    namesOf(r).some((route) => [r.direction, nameText(r.direction)].some((d) => isSame(`${route} ${d}`, typed)))
+  );
+  if (exact) return { route: exact.route, direction: exact.direction };
+
+  const ways = known.filter((r) => namesOf(r).some((route) => isSame(route, typed)));
+  if (ways.length === 1) return { route: ways[0].route, direction: ways[0].direction };
+  if (ways.length) throw new Error(`Which way? ${ways.map(routeText).join(" or ")}.`);
+  // Not in the timetable. The first word is the route, the rest is where it was going.
+  const [route, ...rest] = typed.split(/\s+/);
+  return { route, direction: rest.join(" ") || null };
+}
+
+/** "8:05", "0805" or "8:05 pm" as "08:05". */
+function readClock(text) {
+  const [, h, m, half] = /^(\d{1,2})[:.]?(\d{2})\s*([ap]m)?$/i.exec(text.trim()) || [];
+  const hour = half ? (Number(h) % 12) + (/p/i.test(half) ? 12 : 0) : Number(h);
+  if (!m || hour > 23 || Number(m) > 59 || (half && Number(h) > 12)) {
+    throw new Error("Write the time like 17:45.");
+  }
+  return `${String(hour).padStart(2, "0")}:${m}`;
+}
+
+/** The first time after getting on that the clock shows this. Rides can go past midnight. */
+function endTime(start, clockTime) {
+  const minuteOf = (time) => Number(time.slice(0, 2)) * 60 + Number(time.slice(3));
+  const minutes = (minuteOf(clockTime) - minuteOf(clock(start)) + 1440) % 1440;
+  if (minutes > 360) throw new Error(`You got on at ${clock(start)}. Check the time you got off.`);
+  const day = start.slice(0, 10);
+  return `${clockTime < clock(start) ? shiftDate(day, 1) : day}T${clockTime}:00`;
+}
+
+/** How to put rides back the way they are now. */
+function undo(rides) {
+  const { ledger, askKey } = state;
+  const before = structuredClone(rides);
+  const wasAsked = isWaiting(before[0]);
+  const run = () => {
+    if (state.ledger !== ledger) {
+      throw new Error("Your rides changed since then, so this cannot be undone any more.");
+    }
+    const isBack = wasAsked && !isWaiting(findRide(before[0].id));
+    for (const ride of before) Object.assign(findRide(ride.id), ride);
+    refreshQueueAnalysis(ledger, state.patterns);
+    if (wasAsked) state.askKey = askKey;
+    commit(isBack ? "Undone. The question is back." : "Undone.");
+  };
+  return { label: "Undo", run };
+}
+
+// What to say when an answer leads to another question about the same ride.
+const NEXT_QUESTION = {
+  multiple_routes: "Saved. Several routes go there, so pick yours.",
+  no_matching_route: "Saved, but the timetable has no route between these stops.",
+};
+
+/** Saves a change to rides, shows what became of them, and offers to take it back. */
+function change(rides, changes, { isFromCard = false } = {}) {
+  const [ride] = rides;
+  const isNote = !changes.status; // a note answers nothing
+  const isAnswer = isWaiting(ride);
+  const action = undo(rides);
+  for (const { id } of rides) updateRide(state.ledger, id, changes, state.patterns);
+  const stillAsks = !isNote && isWaiting(ride);
+  if (stillAsks) {
+    openedRide.inFull = false;
+    state.askKey = isFromCard ? listQuestions().find((q) => q.rides.includes(ride)).key : state.askKey;
+  } else {
+    $("ride-modal").close();
+  }
+
+  const saved = rides.length > 1 ? `Saved ${rides.length} rides` : "Saved";
+  let text = isAnswer || changes.route ? `${saved} as ${routeText(ride)}.` : "Ride saved.";
+  if (stillAsks) text = NEXT_QUESTION[ride.review_reason] || "Saved. One more question about this ride.";
+  if (isNote) text = "Note saved.";
+  commit(text, { action });
+  if (isFromCard) followQuestion();
+}
+
+function answerTyped(form) {
+  const rides = ridesOf(form);
+  const [ride] = rides;
+  const { answer, clock: time } = form.elements;
+  const { needs } = form.dataset;
+  const names = choicesFor(ride);
+  let changes;
+  if (needs === "route") {
+    changes = readRoute(answer.value, names.routes);
+  } else {
+    if (!answer.value.trim()) throw new Error("Type the name of the stop.");
+    changes =
+      needs === "entry"
+        ? { entry_stop: readStop(answer.value, names.entry_stops) }
+        : { exit_stop: readStop(answer.value, names.exit_stops) };
+    if (time?.value.trim()) changes.end_time = endTime(ride.start_time, readClock(time.value));
+  }
+  change(rides, { ...changes, status: "confirmed" }, { isFromCard: isOnCard(form) });
+}
+
+function deleteRide(id, note = "") {
+  const action = undo([findRide(id)]);
+  $("ride-modal").close();
+  softDeleteRide(state.ledger, id, note, state.patterns);
+  commit("Ride deleted. Adding the same file again will not bring it back.", { action });
+}
+
+/* ---------- One ride ---------- */
+
+const openedRide = { id: null, inFull: false, before: null };
+
+const FORM = {
+  route: "edit-route",
+  entry_stop: "edit-entry-stop",
+  exit_stop: "edit-exit-stop",
+  date: "edit-date",
+  start: "edit-start-clock",
+  end: "edit-end-clock",
+  note: "edit-note",
+};
+
+const formValues = () =>
+  Object.fromEntries(Object.entries(FORM).map(([name, id]) => [name, $(id).value.trim()]));
+
+const isFormChanged = () =>
+  $("ride-modal").open &&
+  !$("ride-edit-form").classList.contains("hidden") &&
+  JSON.stringify(formValues()) !== JSON.stringify(openedRide.before);
+
+/** Shows the question about a ride, or everything about it when nothing is asked or `inFull`. */
+function openRide(id, { inFull = openedRide.id === id && openedRide.inFull } = {}) {
+  const ride = findRide(id);
+  const dialog = $("ride-modal");
+  if (!ride) {
+    dialog.close();
+    return;
+  }
+  Object.assign(openedRide, { id, inFull });
+  const asks = isWaiting(ride) && !inFull;
+  const title = asks ? questionFor(ride).title : hasRoute(ride) ? directionText(ride) || ride.route : routeText(ride);
+  $("modal-title").innerHTML = `${asks ? "" : badge(ride)}<span>${escapeHtml(title)}</span>`;
+  $("modal-when").textContent = rideWhen(ride);
+  $("modal-question").classList.toggle("hidden", !asks);
+  $("modal-question").innerHTML = asks ? askHtml([ride], "dialog") : "";
+  $("ride-edit-form").classList.toggle("hidden", asks);
+  if (asks) fillNames($("modal-question"));
+  else fillForm(ride);
+  if (!dialog.open) dialog.showModal();
+}
+
+function fillForm(ride) {
+  const values = {
+    route: hasRoute(ride) ? routeText(ride) : "",
+    entry_stop: ride.entry_stop || "",
+    exit_stop: ride.exit_stop || "",
+    date: ride.start_time.slice(0, 10),
+    start: clock(ride.start_time),
+    end: clock(ride.end_time),
+    note: ride.note || "",
+  };
+  for (const [name, id] of Object.entries(FORM)) $(id).value = values[name];
+  openedRide.before = formValues();
+
+  const tap = (stop, time) =>
+    stop ? `${stop}, ${plainDay(time)} at ${clock(time)}` : "no tap";
+  $("modal-raw-provenance").textContent =
+    `On: ${tap(ride.raw_entry_stop, ride.raw_entry_time)}. Off: ${tap(ride.raw_exit_stop, ride.raw_exit_time)}.`;
+  $("modal-error").classList.add("hidden");
+  const names = choicesFor(ride);
+  $("known-routes").innerHTML = datalist(names.routes.map(routeText));
+  $("known-entry-stops").innerHTML = datalist(names.entry_stops);
+  $("known-exit-stops").innerHTML = datalist(names.exit_stops);
+}
+
+/** Sends only what was changed, so that the rest stays as it is. */
+function saveForm() {
+  const ride = findRide(openedRide.id);
+  const now = formValues();
+  const isChanged = (...names) => names.some((name) => now[name] !== openedRide.before[name]);
+  const names = choicesFor(ride);
+  const changes = {};
+  if (isChanged("route")) {
+    Object.assign(changes, now.route ? readRoute(now.route, names.routes) : { route: null, direction: null });
+  }
+  if (isChanged("entry_stop")) changes.entry_stop = readStop(now.entry_stop, names.entry_stops);
+  if (isChanged("exit_stop")) changes.exit_stop = readStop(now.exit_stop, names.exit_stops) || null;
+  if (isChanged("date", "start")) {
+    if (!now.date) throw new Error("Pick the day of the ride.");
+    changes.start_time = `${now.date}T${readClock(now.start)}:00`;
+  }
+  if (isChanged("date", "start", "end")) {
+    changes.end_time = now.end ? endTime(changes.start_time || ride.start_time, readClock(now.end)) : null;
+  }
+  if (Object.keys(changes).length) changes.status = "confirmed";
+  if (isChanged("note")) changes.note = now.note;
+  if (Object.keys(changes).length) change([ride], changes);
+  else $("ride-modal").close();
+}
+
+/* ---------- Actions ---------- */
+
+/** Each may throw an Error written for the user when it makes no sense for that ride. */
+const ACTIONS = {
+  "open-day": (el) => renderDay(el.dataset.date),
+  "open-ride": (el, id) => openRide(id, { inFull: false }),
+  "ride-details": (el, id) => openRide(id, { inFull: true }),
+  "filter-route": (el) => setRouteFilter(state.routeFilter === el.dataset.key ? null : el.dataset.key),
+  "show-question": (el) => showQuestion(Number(el.dataset.step)),
+  "ask-each": (el, id) => {
+    state.askEach.add(state.askKey);
+    state.askKey = String(id);
+    state.questions = listQuestions();
+    pickQuestion();
+    renderQueue();
+    followQuestion();
+  },
+  "type-answer": (el, id) => {
+    const box = el.closest(".ask, .ask-body");
+    box.querySelector(".ask-form").classList.remove("hidden");
+    box.querySelector("[name=answer]").focus();
+    if (ridesOf(el).length > 1) el.remove();
+    else el.outerHTML = linkHtml(findRide(id), "ride-details", "More details");
+    fillNames(box);
+  },
+  "pick-route": (el) => {
+    const { route, direction } = el.dataset;
+    change(ridesOf(el), { route, direction, status: "confirmed" }, { isFromCard: isOnCard(el) });
+  },
+  "confirm-ride": (el) => change(ridesOf(el), { status: "confirmed" }, { isFromCard: isOnCard(el) }),
+  "accept-exit": (el, id) => {
+    const action = undo([findRide(id)]);
+    const ride = applyExitSuggestion(state.ledger, id, state.patterns);
+    $("ride-modal").close();
+    commit(`Saved with ${ride.exit_stop} as a guess.`, { action });
+    if (isOnCard(el)) followQuestion();
+  },
+  "delete-ride": (el, id) => {
+    const isFromCard = isOnCard(el);
+    deleteRide(id);
+    if (isFromCard) followQuestion();
+  },
+  "restore-ride": (el, id) => {
+    restoreRide(state.ledger, id, state.patterns);
+    commit("Ride restored.");
+  },
+};
+
+document.addEventListener("click", (e) => {
+  const el = e.target.closest("[data-action]");
+  if (!el) return;
+  const isAnswer = isOnCard(el) && el.dataset.action !== "show-question";
+  if (isAnswer && performance.now() - state.askedAt < 400) return;
+  hideTip();
   try {
-    runRideAction(action, rideId, actionEl);
+    ACTIONS[el.dataset.action](el, Number(el.dataset.rideId));
   } catch (err) {
-    showToast(err.message);
+    showError(err);
   }
 });
 
-$("clear-filter-btn").addEventListener("click", () => {
-  uiState.routeFilter = null;
-  renderSelectedMonth();
+document.addEventListener("submit", (e) => {
+  const form = e.target.closest(".ask-form");
+  if (!form) return;
+  e.preventDefault();
+  form.querySelector(".field-error").textContent = "";
+  try {
+    answerTyped(form);
+  } catch (err) {
+    form.querySelector(".field-error").textContent = err.message;
+  }
 });
 
-$("month-select").addEventListener("change", (e) => {
-  uiState.selectedMonth = e.target.value;
-  uiState.routeFilter = null;
-  renderSelectedMonth();
+/* ---------- Tabs ---------- */
+
+const tabs = () => [...document.querySelectorAll(".tab-btn")];
+
+function showView(view) {
+  state.view = view;
+  for (const tab of tabs()) {
+    const isActive = tab.dataset.view === view;
+    tab.setAttribute("aria-selected", String(isActive));
+    tab.tabIndex = isActive ? 0 : -1;
+    $(`view-${tab.dataset.view}`).classList.toggle("hidden", !isActive);
+  }
+}
+
+/* ---------- Events: files ---------- */
+
+const pickFile = () => $("file-input").click();
+for (const id of ["hero-file-btn", "add-file-btn"]) $(id).addEventListener("click", pickFile);
+$("file-input").addEventListener("change", async (e) => {
+  await importFiles(e.target.files);
+  e.target.value = "";
+});
+// Somebody who closes the file window without a file may not have one yet.
+$("file-input").addEventListener("cancel", () => {
+  if (ownRideCount() === 0) showToast("No Arc file yet?", { action: { label: "Where to get it", run: showHow } });
+});
+for (const id of ["restore-btn", "hero-restore-btn"]) {
+  $(id).addEventListener("click", () => $("restore-file-input").click());
+}
+$("restore-file-input").addEventListener("change", async (e) => {
+  if (e.target.files[0]) await openBackup(e.target.files[0]);
+  e.target.value = "";
 });
 
+// A file can be dropped anywhere on the page.
+const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes("Files");
+const showDropHint = (isVisible) => $("drop-hint").classList.toggle("hidden", !isVisible);
+window.addEventListener("dragover", (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  showDropHint(true);
+});
+window.addEventListener("dragleave", (e) => {
+  if (!e.relatedTarget) showDropHint(false);
+});
+window.addEventListener("drop", (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  showDropHint(false);
+  importFiles(e.dataTransfer.files);
+});
+
+/* ---------- Events: menu and messages ---------- */
+
+for (const [type, listener] of [
+  ["pointerenter", () => clearTimeout(showToast.timer)],
+  ["focusin", () => clearTimeout(showToast.timer)],
+  ["pointerleave", startToastTimer],
+  ["focusout", startToastTimer],
+]) {
+  $("toast").addEventListener(type, listener);
+}
+
+$("try-sample-btn").addEventListener("click", showSample);
+$("leave-sample-btn").addEventListener("click", leaveSample);
+$("backup-btn").addEventListener("click", saveBackup);
+$("clear-data-btn").addEventListener("click", deleteEverything);
+$("toggle-log-btn").addEventListener("click", () => $("parse-output-box").showModal());
+$("toggle-import-opts-btn").addEventListener("click", () => $("import-options").classList.toggle("hidden"));
+for (const id of ["how-btn", "import-note-how-btn"]) $(id).addEventListener("click", showHow);
+$("import-note-close").addEventListener("click", () => showImportNote(""));
+$("more-menu").addEventListener("click", (e) => {
+  if (e.target.closest("button")) $("more-menu").hidePopover();
+});
+
+$("queue-toggle-btn").addEventListener("click", () => {
+  state.areQuestionsOpen = !state.areQuestionsOpen;
+  renderQueue();
+  followQuestion();
+  $("queue-list").querySelector(".ask")?.focus();
+});
+
+/* ---------- Events: month and views ---------- */
+
+$("month-select").addEventListener("change", (e) => showMonth(e.target.value));
 $("prev-month-btn").addEventListener("click", () => shiftMonth(-1));
 $("next-month-btn").addEventListener("click", () => shiftMonth(1));
-$("show-deleted-toggle").addEventListener("change", () => renderSelectedMonth());
+$("this-month-btn").addEventListener("click", () => showMonth(newestMonth()));
+$("filter-chip").addEventListener("click", () => setRouteFilter(null));
+$("show-deleted-toggle").addEventListener("change", renderList);
 
-document.querySelectorAll(".tab-btn").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    const view = btn.getAttribute("data-view");
-    uiState.activeView = view;
-    document.querySelectorAll(".tab-btn").forEach((b) => {
-      const active = b === btn;
-      b.classList.toggle("active", active);
-      b.setAttribute("aria-selected", String(active));
-    });
-    document.querySelectorAll(".view-pane").forEach((pane) => pane.classList.add("hidden"));
-    $(`view-${view}`).classList.remove("hidden");
+for (const tab of tabs()) {
+  tab.addEventListener("click", () => {
+    showView(tab.dataset.view);
+    rememberPlace();
   });
+  tab.addEventListener("keydown", (e) => {
+    const all = tabs();
+    const step = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
+    const next = { Home: all[0], End: all.at(-1) }[e.key] || (step && all.at((all.indexOf(tab) + step) % all.length));
+    if (!next) return;
+    e.preventDefault();
+    next.focus();
+    next.click();
+  });
+}
+
+$("calendar-grid").addEventListener("keydown", moveToDay);
+for (const id of ["calendar-grid", "preview-grid"]) {
+  $(id).addEventListener("pointerover", (e) => {
+    const chip = e.pointerType === "mouse" && e.target.closest(".chip");
+    if (chip) showTip(chip);
+    else hideTip();
+  });
+  $(id).addEventListener("pointerleave", hideTip);
+}
+window.addEventListener("scroll", hideTip, { passive: true });
+
+$("calendar-legend").addEventListener("pointerover", (e) => {
+  const row = e.pointerType === "mouse" && e.target.closest(".route-row");
+  if (row) dimOtherRoutes(row.dataset.key);
 });
+$("calendar-legend").addEventListener("pointerleave", () => dimOtherRoutes(state.routeFilter));
+
+/* ---------- Events: saving a month ---------- */
 
 $("copy-text-btn").addEventListener("click", async () => {
-  await navigator.clipboard.writeText($("plain-text-output").textContent);
-  showToast("Copied plain-text output to clipboard.");
-});
-
-$("download-png-btn").addEventListener("click", async () => {
-  if (!uiState.selectedMonth) return;
-  const btn = $("download-png-btn");
-  const [year, month] = uiState.selectedMonth.split("-").map(Number);
-  btn.disabled = true;
-  btn.textContent = "Rendering…";
   try {
-    const payload = buildMonthCalendarPayloadFromRides(uiState.ledger.rides, year, month);
-    const blob = await renderCalendarPngBlob(payload);
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `${uiState.selectedMonth.replace("-", "_")}.png`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 10000);
-    showToast(`Downloaded ${a.download}.`);
-  } catch (err) {
-    showToast(err.message || "PNG render failed.");
-  } finally {
-    btn.disabled = false;
-    btn.textContent = "Download PNG";
+    await navigator.clipboard.writeText($("plain-text-output").textContent);
+    showToast("Copied.");
+  } catch {
+    showToast("The browser did not allow copying. Select the text and copy it yourself.", { isBad: true });
   }
 });
 
-$("download-csv-btn").addEventListener("click", () => {
-  if (!uiState.selectedMonth) return;
-  const rides = listRidesForMonth(uiState.ledger, uiState.selectedMonth, { includeDeleted: false });
-  const csvStr = ridesToCsvString(rides);
-  const blob = new Blob([csvStr], { type: "text/csv;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = `${uiState.selectedMonth.replace("-", "_")}.csv`;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 10000);
-  showToast(`Exported ${a.download}.`);
-});
+const DOWNLOADS = {
+  png: (btn, name) =>
+    whileBusy(btn, "Drawing the picture…", async () => {
+      download(await renderCalendarPngBlob(state.calendar), name);
+      showToast(`Saved ${name}.`);
+    }),
+  csv: (btn, name) => {
+    download(new Blob([ridesToCsvString(state.rides)], { type: "text/csv;charset=utf-8" }), name);
+    showToast(`Saved ${name}.`);
+  },
+};
+for (const btn of document.querySelectorAll("[data-download]")) {
+  const { download: kind } = btn.dataset;
+  btn.addEventListener("click", () => DOWNLOADS[kind](btn, `${state.month.replace("-", "_")}.${kind}`));
+}
 
-$("modal-close-btn").addEventListener("click", () => $("ride-modal").close());
-$("modal-cancel-btn").addEventListener("click", () => $("ride-modal").close());
+/* ---------- Events: dialogs ---------- */
+
+for (const dialog of document.querySelectorAll("dialog")) {
+  // A click outside closes, unless it began inside or would throw away an edit.
+  let pressedOutside = false;
+  dialog.addEventListener("pointerdown", (e) => {
+    pressedOutside = e.target === dialog;
+  });
+  dialog.addEventListener("click", (e) => {
+    const outside = e.target === dialog && pressedOutside;
+    if (e.target.closest("[data-close]") || (outside && !(dialog.id === "ride-modal" && isFormChanged()))) {
+      dialog.close();
+    }
+  });
+  // A message in a dialog that closes goes on in the page.
+  dialog.addEventListener("close", () => {
+    const toast = $("toast");
+    if (!dialog.contains(toast)) return;
+    const wasOpen = toast.matches(":popover-open");
+    document.body.append(toast);
+    if (wasOpen) toast.showPopover();
+  });
+}
+
+$("confirm-yes-btn").addEventListener("click", () => $("confirm-modal").close("yes"));
 
 $("ride-edit-form").addEventListener("submit", (e) => {
   e.preventDefault();
-  const rideId = Number($("edit-ride-id").value);
-  const changes = {
-    route: $("edit-route").value,
-    direction: $("edit-direction").value,
-    entry_stop: $("edit-entry-stop").value,
-    exit_stop: $("edit-exit-stop").value,
-    start_time: $("edit-start-time").value,
-    end_time: $("edit-end-time").value,
-    note: $("edit-note").value,
-    status: "confirmed",
-  };
   try {
-    updateRide(uiState.ledger, rideId, changes, uiState.patterns);
+    saveForm();
   } catch (err) {
-    showToast(err.message);
-    return;
+    $("modal-error").textContent = err.message;
+    $("modal-error").classList.remove("hidden");
   }
-  $("ride-modal").close();
-  commit("Ride saved locally.");
 });
 
-$("modal-delete-btn").addEventListener("click", () => {
-  const rideId = Number($("edit-ride-id").value);
-  const note = $("edit-note").value.trim() || "Manually deleted";
-  softDeleteRide(uiState.ledger, rideId, note, uiState.patterns);
-  $("ride-modal").close();
-  commit("Ride soft-deleted (protected across re-uploads).");
-});
+$("modal-delete-btn").addEventListener("click", () => deleteRide(openedRide.id, $("edit-note").value.trim()));
 
 // Another tab changed the rides: show its version now instead of colliding with it on the next save.
 window.addEventListener("storage", (e) => {
   if (e.key !== null && e.key !== STORAGE_KEY) return;
   if ($("ride-modal").open) {
     $("ride-modal").close();
-    showToast("Your rides changed in another tab. Please make this edit again.");
+    showToast("Your rides changed in another tab. Please make this edit again.", { isBad: true });
   }
-  uiState.ledger = loadLedgerFromStorage();
+  state.ledger = loadLedgerFromStorage();
   renderAll();
 });
 
-/* --- Bootstrap --- */
+/* ---------- Start ---------- */
 
 async function bootstrap() {
-  uiState.ledger = loadLedgerFromStorage();
+  state.ledger = loadLedgerFromStorage();
+  const place = /^#(\d{4}-(?:0[1-9]|1[0-2]))?\/?(table|text)?$/.exec(location.hash);
+  if (state.ledger.rides.length > 0) {
+    state.month = place?.[1] || null;
+    if (place?.[2]) showView(place[2]);
+  }
   renderAll();
   try {
-    await ensurePatternsLoaded();
-    if (uiState.ledger.rides.length > 0) {
-      refreshQueueAnalysis(uiState.ledger, uiState.patterns);
+    await loadTimetable();
+    if (state.ledger.rides.length > 0) {
+      refreshQueueAnalysis(state.ledger, state.patterns);
       renderAll();
     }
   } catch (err) {
-    $("gtfs-badge").textContent = "GTFS offline";
-    showToast(err.message);
+    $("gtfs-badge").textContent = "Did not load";
+    showError(err);
   }
 }
 

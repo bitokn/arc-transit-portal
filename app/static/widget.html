@@ -1,409 +1,192 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <title>ETS Transit Widget</title>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Arc Transit widget</title>
   <meta name="theme-color" content="#003DA5" />
+  <link rel="icon" href="/static/icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="/static/icon-180.png" />
+  <link rel="preload" href="/static/fonts/barlow-semi-condensed-latin-700-normal.woff2" as="font" type="font/woff2" crossorigin />
+  <link rel="stylesheet" href="/static/styles.css?v=2" />
   <style>
-    :root {
-      --ets-blue: #003DA5;
-      --ets-blue-deep: #002B75;
-      --ets-blue-surface: rgba(255, 255, 255, 0.11);
-      --ets-blue-surface-strong: rgba(255, 255, 255, 0.18);
-      --ets-border: rgba(255, 255, 255, 0.16);
-      --text-primary: #FFFFFF;
-      --text-secondary: rgba(255, 255, 255, 0.78);
-      --text-muted: rgba(255, 255, 255, 0.6);
-      --radius-lg: 24px;
-      --radius-md: 14px;
-      --radius-sm: 10px;
+    /* Made of the portal's own pieces, for one column on a phone. */
+    .widget-inner {
+      max-width: 552px;
+      margin: 0 auto;
+      padding: 0 16px;
     }
 
-    * {
-      box-sizing: border-box;
-      margin: 0;
-      padding: 0;
+    /* Transit blue, in light and dark alike. */
+    .widget-top {
+      padding: calc(12px + env(safe-area-inset-top)) 0 14px;
+      background: #003da5;
+      color: #ffffff;
     }
 
-    body {
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Helvetica, Arial, sans-serif;
-      background: linear-gradient(160deg, #001F54 0%, #002B75 45%, #001A44 100%);
-      color: var(--text-primary);
-      min-height: 100vh;
-      display: flex;
-      justify-content: center;
-      align-items: flex-start;
-      padding: 16px;
-    }
-
-    .widget-card {
-      width: 100%;
-      max-width: 440px;
-      background: linear-gradient(175deg, #0045B8 0%, var(--ets-blue) 45%, var(--ets-blue-deep) 100%);
-      border: 1px solid var(--ets-border);
-      border-radius: var(--radius-lg);
-      padding: 18px;
-      box-shadow: 0 20px 50px rgba(0, 12, 36, 0.45);
-    }
-
-    .header {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      margin-bottom: 16px;
-    }
-
-    .title-group h1 {
-      font-size: 1.05rem;
-      font-weight: 700;
-      letter-spacing: -0.01em;
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-
-    .badge {
-      display: inline-block;
-      font-size: 0.65rem;
-      font-weight: 700;
-      text-transform: uppercase;
-      letter-spacing: 0.06em;
-      padding: 2px 7px;
-      border-radius: 999px;
-      background: rgba(255, 255, 255, 0.2);
-      color: #FFFFFF;
-    }
-
-    .date-label {
-      font-size: 0.8rem;
-      color: var(--text-secondary);
-      margin-top: 2px;
-    }
-
-    .header-actions {
-      display: flex;
-      gap: 6px;
-    }
-
-    .icon-btn {
-      background: var(--ets-blue-surface);
-      border: 1px solid var(--ets-border);
-      color: var(--text-primary);
-      border-radius: 999px;
-      padding: 6px 11px;
-      font-size: 0.75rem;
-      font-weight: 600;
-      cursor: pointer;
-      text-decoration: none;
-      transition: background 0.15s ease;
-    }
-
-    .icon-btn:hover {
-      background: var(--ets-blue-surface-strong);
-    }
-
-    .kpi-grid {
+    .widget-top .widget-inner {
       display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      gap: 8px;
-      margin-bottom: 16px;
-    }
-
-    .kpi {
-      background: var(--ets-blue-surface);
-      border: 1px solid var(--ets-border);
-      border-radius: var(--radius-md);
-      padding: 10px 12px;
-    }
-
-    .kpi-label {
-      font-size: 0.68rem;
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
-      color: var(--text-secondary);
-      margin-bottom: 4px;
-    }
-
-    .kpi-value {
-      font-size: 1.35rem;
-      font-weight: 800;
-      letter-spacing: -0.02em;
-      line-height: 1.1;
-    }
-
-    .kpi-sub {
-      font-size: 0.72rem;
-      color: var(--text-muted);
-      margin-top: 3px;
-    }
-
-    .section {
-      background: rgba(0, 20, 56, 0.24);
-      border: 1px solid rgba(255, 255, 255, 0.1);
-      border-radius: var(--radius-md);
-      padding: 12px;
-      margin-bottom: 12px;
-    }
-
-    .section-head {
-      display: flex;
+      grid-template-columns: minmax(0, 1fr) auto auto;
       align-items: center;
-      justify-content: space-between;
-      margin-bottom: 10px;
+      gap: 0 8px;
     }
 
-    .section-title {
-      font-size: 0.75rem;
-      font-weight: 700;
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
-      color: var(--text-secondary);
+    .widget-top h1 {
+      font-size: clamp(27px, 8.4vw, 32px);
+      white-space: nowrap;
     }
 
-    .toggle-group {
-      display: inline-flex;
-      background: rgba(255, 255, 255, 0.12);
-      border-radius: 999px;
-      padding: 2px;
-      gap: 2px;
+    .widget-top p {
+      grid-column: 1 / -1;
     }
 
-    .toggle-btn {
+    .widget-top .btn {
+      border-color: rgb(255 255 255 / 0.5);
       background: transparent;
-      border: none;
-      color: var(--text-secondary);
-      font-size: 0.7rem;
-      font-weight: 700;
-      padding: 3px 9px;
-      border-radius: 999px;
-      cursor: pointer;
+      color: inherit;
     }
 
-    .toggle-btn.active {
-      background: #FFFFFF;
-      color: var(--ets-blue);
+    .widget-top :focus-visible {
+      outline-color: #ffffff;
     }
 
-    /* Stacked-bar calendar strip */
-    .cal-strip {
+    main.widget-inner {
+      padding-block: 14px calc(24px + env(safe-area-inset-bottom));
+    }
+
+    /* The end of the calendar: as many columns as days asked for. */
+    .weekdays,
+    .days {
+      grid-template-columns: repeat(var(--days, 7), minmax(0, 1fr));
+      gap: 4px;
+    }
+
+    .days {
+      min-height: 124px;
+    }
+
+    .days .chip {
+      cursor: default;
+    }
+
+    .totals {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 2px 20px;
+      margin: 12px 0 0;
+      color: var(--ink-2);
+      font-size: 15px;
+    }
+
+    .note-line {
+      margin: 14px 0 0;
+      text-wrap: balance;
+    }
+
+    .recent {
+      margin-top: 24px;
+    }
+
+    .recent h2 {
+      font-size: 21px;
+    }
+
+    .recent li {
       display: grid;
-      gap: 8px;
+      grid-template-columns: 62px minmax(0, 1fr) auto;
+      gap: 0 10px;
+      padding: 10px 0;
+      border-bottom: 1px solid var(--line);
+      font-size: 15px;
     }
 
-    .cal-day-col {
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
+    .recent .badge {
+      justify-self: start;
     }
 
-    .cal-day-head {
-      text-align: center;
-      font-size: 0.72rem;
-      font-weight: 600;
-      color: var(--text-secondary);
-      padding-bottom: 3px;
-      border-bottom: 2px solid transparent;
+    .recent p,
+    .recent time span {
+      color: var(--ink-2);
+      font-size: 14px;
     }
 
-    .cal-day-head.today {
-      color: #FFFFFF;
-      font-weight: 800;
-      border-bottom-color: #FFFFFF;
-    }
-
-    .cal-stack {
-      height: 112px;
-      display: flex;
-      flex-direction: column;
-      border-radius: var(--radius-sm);
-      overflow: hidden;
-      border: 1px solid rgba(255, 255, 255, 0.22);
-      background: rgba(255, 255, 255, 0.08);
-    }
-
-    .cal-seg {
-      flex: 1;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      font-size: 0.72rem;
-      font-weight: 800;
-      border-bottom: 1.5px solid #FFFFFF;
-      padding: 0 4px;
-      overflow: hidden;
-      white-space: nowrap;
-      text-overflow: ellipsis;
-    }
-
-    .cal-seg:last-child {
-      border-bottom: none;
-    }
-
-    .cal-empty {
-      flex: 1;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      color: var(--text-muted);
-      font-size: 0.85rem;
-    }
-
-    /* Recent rides list */
-    .rides-list {
-      display: flex;
-      flex-direction: column;
-      gap: 7px;
-    }
-
-    .ride-row {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      background: rgba(255, 255, 255, 0.07);
-      border-radius: var(--radius-sm);
-      padding: 8px 10px;
-    }
-
-    .route-pill {
-      min-width: 44px;
-      text-align: center;
-      font-size: 0.75rem;
-      font-weight: 800;
-      padding: 4px 7px;
-      border-radius: 8px;
-      flex-shrink: 0;
-      border: 1px solid rgba(255, 255, 255, 0.2);
-    }
-
-    .ride-meta {
-      flex: 1;
-      min-width: 0;
-    }
-
-    .ride-stops {
-      font-size: 0.8rem;
-      font-weight: 600;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-
-    .ride-sub {
-      font-size: 0.7rem;
-      color: var(--text-secondary);
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      margin-top: 1px;
-    }
-
-    .ride-time {
-      text-align: right;
-      flex-shrink: 0;
-    }
-
-    .ride-clock {
-      font-size: 0.78rem;
-      font-weight: 700;
-    }
-
-    .ride-dur {
-      font-size: 0.68rem;
-      color: var(--text-muted);
-    }
-
-    /* Collapsible KWGT helper */
-    details.kwgt-helper {
-      background: rgba(0, 15, 42, 0.35);
-      border: 1px solid rgba(255, 255, 255, 0.12);
-      border-radius: var(--radius-md);
-      padding: 10px 12px;
-      font-size: 0.76rem;
-    }
-
-    details.kwgt-helper summary {
-      cursor: pointer;
-      font-weight: 700;
-      color: var(--text-secondary);
-      list-style: none;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-    }
-
-    details.kwgt-helper summary::-webkit-details-marker {
-      display: none;
-    }
-
-    .kwgt-body {
-      margin-top: 10px;
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-      color: var(--text-secondary);
-    }
-
-    .kwgt-code {
+    .recent :is(p, time) span {
       display: block;
-      background: rgba(0, 0, 0, 0.32);
-      border: 1px solid rgba(255, 255, 255, 0.12);
+    }
+
+    .recent time {
+      font-variant-numeric: tabular-nums;
+      text-align: right;
+    }
+
+    @media (max-width: 359px) {
+      .recent li {
+        grid-template-columns: 62px minmax(0, 1fr);
+      }
+
+      .recent time {
+        grid-column: 2;
+        text-align: left;
+      }
+
+      .recent time span {
+        display: inline;
+        margin-left: 8px;
+      }
+    }
+
+    .phone-help {
+      margin-top: 22px;
+      font-size: 15px;
+    }
+
+    .phone-help summary {
+      min-height: var(--control);
+      cursor: pointer;
+    }
+
+    .phone-help p {
+      margin: 10px 0 5px;
+      color: var(--ink-2);
+    }
+
+    .phone-help code {
+      display: block;
+      padding: 10px 12px;
       border-radius: 8px;
-      padding: 7px 9px;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      font-size: 0.68rem;
-      color: #E2EEFF;
-      word-break: break-all;
+      background: var(--sunken);
+      font: 400 13px/1.5 var(--mono);
+      overflow-wrap: anywhere;
       user-select: all;
-    }
-
-    .kwgt-label {
-      font-size: 0.68rem;
-      text-transform: uppercase;
-      letter-spacing: 0.04em;
-      color: var(--text-muted);
-      margin-bottom: 3px;
-    }
-
-    .status-box {
-      text-align: center;
-      padding: 28px 16px;
-      color: var(--text-secondary);
-      font-size: 0.9rem;
-    }
-
-    .status-box a {
-      display: inline-block;
-      margin-top: 12px;
-      background: #FFFFFF;
-      color: var(--ets-blue);
-      padding: 8px 16px;
-      border-radius: 999px;
-      text-decoration: none;
-      font-weight: 700;
-      font-size: 0.85rem;
     }
   </style>
 </head>
 <body>
-  <main class="widget-card" id="widgetCard">
-    <header class="header">
-      <div class="title-group">
-        <h1>Arc Transit <span class="badge">ETS Blue</span></h1>
-        <div class="date-label" id="dateLabel">Loading…</div>
-      </div>
-      <div class="header-actions">
-        <button class="icon-btn" id="refreshBtn" type="button" title="Refresh">↻</button>
-        <a class="icon-btn" href="/">Portal</a>
-      </div>
-    </header>
-
-    <div id="contentArea">
-      <div class="status-box">Loading transit stats…</div>
+  <svg class="sprite" aria-hidden="true" focusable="false">
+    <symbol id="i-reload" viewBox="0 0 20 20"><path d="M16.2 10a6.2 6.2 0 1 1-1.9-4.5l1.9 1.8M16.4 3.4v4h-4" /></symbol>
+    <symbol id="i-ask" viewBox="0 0 20 20"><circle cx="10" cy="10" r="7.5" /><path d="M7.9 8a2.1 2.1 0 1 1 3 1.9c-.6.3-.9.7-.9 1.4M10 13.7v.1" /></symbol>
+  </svg>
+  <header class="widget-top">
+    <div class="widget-inner">
+      <h1 id="widget-date">Rides</h1>
+      <button id="refresh-btn" type="button" class="btn btn-icon" aria-label="Load again">
+        <svg class="icon" aria-hidden="true"><use href="#i-reload" /></svg>
+      </button>
+      <a class="btn" href="/">Portal</a>
+      <p id="widget-today" role="status">Loading…</p>
     </div>
+  </header>
+  <main class="widget-inner">
+    <div id="widget-body"></div>
+    <details id="phone-help" class="phone-help hidden">
+      <summary>Show this in a home-screen widget app</summary>
+      <p>Picture of these days:</p>
+      <code id="picture-address"></code>
+      <p>Rides today, as a KWGT formula:</p>
+      <code id="kwgt-formula"></code>
+    </details>
   </main>
-
-  <script src="/static/widget.js" defer></script>
+  <script src="/static/names.js"></script>
+  <script src="/static/widget.js?v=2"></script>
 </body>
 </html>

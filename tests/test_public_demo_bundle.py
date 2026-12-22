@@ -45,6 +45,15 @@ def test_public_demo_static_assets_and_relative_paths():
         assert target.exists(), f"Broken relative asset in demo/index.html: {rel}"
 
 
+def test_link_preview_picture_is_part_of_the_published_page():
+    html = (DEMO_DIR / "index.html").read_text(encoding="utf-8")
+    site = re.search(r'property="og:url" content="([^"]+/)"', html)
+    picture = re.search(r'property="og:image" content="([^"]+)"', html)
+    assert site and picture
+    assert picture[1].startswith(site[1])
+    assert (DEMO_DIR / picture[1].removeprefix(site[1])).is_file()
+
+
 def test_synthetic_sample_csv_is_deterministic_and_verified_against_fixed_fixture():
     committed_csv = (DEMO_DIR / "data" / "sample_arc_export.csv").read_text(encoding="utf-8")
     regenerated_csv = generate_synthetic_sample_csv()
