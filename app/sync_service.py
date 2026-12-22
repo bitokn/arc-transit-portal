@@ -54,7 +54,8 @@ def pair_taps(taps: list[RawTap]) -> tuple[list[PairedTap], list[str]]:
         if tap.tap_type in {"exit", "missing"}:
             if pending_exit is not None:
                 warnings.append(
-                    f"Skipped unpaired exit tap at {pending_exit.timestamp:%Y-%m-%d %H:%M} ({pending_exit.location})"
+                    f"Skipped unpaired exit tap at {pending_exit.timestamp:%Y-%m-%d %H:%M} "
+                    f"({pending_exit.location})"
                 )
             pending_exit = tap
         elif tap.tap_type == "entry":
@@ -73,16 +74,15 @@ def pair_taps(taps: list[RawTap]) -> tuple[list[PairedTap], list[str]]:
 
     if pending_exit is not None:
         warnings.append(
-            f"Skipped unpaired exit tap at {pending_exit.timestamp:%Y-%m-%d %H:%M} ({pending_exit.location})"
+            f"Skipped unpaired exit tap at {pending_exit.timestamp:%Y-%m-%d %H:%M} "
+            f"({pending_exit.location})"
         )
 
     paired_rev.reverse()
     return paired_rev, warnings
 
 
-def detect_time_shift(
-    paired: list[PairedTap], existing_rides: list[dict[str, Any]]
-) -> int | None:
+def detect_time_shift(paired: list[PairedTap], existing_rides: list[dict[str, Any]]) -> int | None:
     """Detects myarc.ca's ±1 hour timezone export bug before writing shifted duplicates.
 
     Returns +60 or -60 (minutes) if a saved ride comes back exactly an hour off and none comes back
@@ -196,14 +196,14 @@ def check_myarc_cooldown(db: Database) -> dt.datetime | None:
     except ValueError:
         db.delete_kv(LOCKOUT_KV_KEY)
         return None
-    if dt.datetime.now(dt.timezone.utc) < until:
+    if dt.datetime.now(dt.UTC) < until:
         return until
     db.delete_kv(LOCKOUT_KV_KEY)
     return None
 
 
 def record_myarc_auth_failure(db: Database, cooldown_minutes: int) -> dt.datetime:
-    until = dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=cooldown_minutes)
+    until = dt.datetime.now(dt.UTC) + dt.timedelta(minutes=cooldown_minutes)
     db.set_kv(LOCKOUT_KV_KEY, until.isoformat(timespec="seconds"))
     return until
 
@@ -225,7 +225,9 @@ def format_ride_line(ride: dict[str, Any]) -> str:
     direction = ride.get("direction") or "Unknown Dir"
     exit_stop = ride.get("exit_stop") or "Unknown"
     tag = f" [{ride['status']}]" if ride["status"] != "confirmed" else ""
-    return f"{route} {direction}: {ride['entry_stop']} ({start}) -> {exit_stop} ({end}) [{dur}]{tag}"
+    return (
+        f"{route} {direction}: {ride['entry_stop']} ({start}) -> {exit_stop} ({end}) [{dur}]{tag}"
+    )
 
 
 def ingest_arc_csv(
@@ -322,7 +324,8 @@ def ingest_arc_csvs(
             msg = (
                 f"Blocked sync: myarc.ca appears to have shifted tap timestamps by "
                 f"{sign}{shift_minutes} minutes compared to your saved history. "
-                f"No rides were written to prevent duplicates. Retry later or check 'Allow time shift'."
+                "No rides were written to prevent duplicates. "
+                "Retry later or check 'Allow time shift'."
             )
             return db.finish_sync_run(
                 run_id,
@@ -448,7 +451,7 @@ def classify_paired_tap(
 ) -> dict[str, Any]:
     """Matches one ride to the routes that serve it, or says why it needs a person's answer."""
     entry_iso = p.entry.timestamp.isoformat(timespec="seconds")
-    base = {
+    base: dict[str, Any] = {
         "raw_entry_stop": p.entry.location,
         "raw_entry_time": entry_iso,
         "raw_exit_stop": p.exit.location if p.exit else None,
@@ -548,7 +551,8 @@ def run_arc_fetch_sync(
     if cooldown_until is not None:
         msg = (
             f"myarc.ca login is paused until {cooldown_until.isoformat()} due to a recent "
-            f"rejected login (prevents account lockout). Upload a CSV manually or reset cooldown once credentials are verified."
+            "rejected login (prevents account lockout). Upload a CSV manually or reset "
+            "cooldown once credentials are verified."
         )
         run_id = db.create_sync_run(user_id, trigger_type="arc_fetch")
         return db.finish_sync_run(run_id, status="error", summary_text=msg, error_message=msg)
@@ -558,9 +562,7 @@ def run_arc_fetch_sync(
     )
 
     try:
-        exports = fetch_arc_exports(
-            settings.myarc_email, settings.myarc_password, start, end
-        )
+        exports = fetch_arc_exports(settings.myarc_email, settings.myarc_password, start, end)
         clear_myarc_cooldown(db)
     except ArcAuthError as exc:
         record_myarc_auth_failure(db, settings.myarc_lockout_cooldown_minutes)

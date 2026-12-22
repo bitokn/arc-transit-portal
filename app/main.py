@@ -12,7 +12,17 @@ from html import escape
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
+from fastapi import (
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+)
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -103,9 +113,7 @@ class RidePatchRequest(BaseModel):
     ) = None
 
 
-def _message_page(
-    title: str, text: str, *links: tuple[str, str], status_code: int
-) -> HTMLResponse:
+def _message_page(title: str, text: str, *links: tuple[str, str], status_code: int) -> HTMLResponse:
     """Small HTML page. Every value is escaped here, so callers can pass outside text safely."""
     link_html = "".join(
         f'<p><a href="{escape(href)}">{escape(label)}</a></p>' for href, label in links
@@ -123,7 +131,9 @@ def _parse_optional_date(raw: str | None) -> dt.date | None:
     try:
         return dt.date.fromisoformat(raw.strip())
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=f"Invalid date '{raw}'. Use YYYY-MM-DD.") from exc
+        raise HTTPException(
+            status_code=400, detail=f"Invalid date '{raw}'. Use YYYY-MM-DD."
+        ) from exc
 
 
 def _rides_to_csv_bytes(rides: list[dict[str, Any]]) -> bytes:
@@ -326,7 +336,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ),
             "google_oauth_configured": cfg.google_oauth_configured,
             "dev_auth_enabled": cfg.allow_dev_auth,
-            "myarc_configured": bool(cfg.myarc_email and cfg.myarc_password) if can_fetch else False,
+            "myarc_configured": bool(cfg.myarc_email and cfg.myarc_password)
+            if can_fetch
+            else False,
             "can_fetch_myarc": can_fetch,
             "local_tz": cfg.local_tz_name,
         }
@@ -371,7 +383,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/auth/dev-login")
     def auth_dev_login(request: Request, response: Response) -> dict[str, Any]:
-        # A forwarded request came through a proxy, so this server is exposed whatever BASE_URL says.
+        # A forwarded request came through a proxy, so this server is exposed
+        # whatever BASE_URL says.
         if not cfg.allow_dev_auth or "x-forwarded-for" in request.headers:
             raise HTTPException(status_code=403, detail="Dev auth is disabled.")
         user = db.upsert_user(cfg.dev_auth_email, display_name="Local Owner")
@@ -401,7 +414,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "default_fetch_from": default_from.isoformat(),
             "default_fetch_to": default_to.isoformat(),
             "can_fetch_myarc": can_fetch,
-            "myarc_configured": bool(cfg.myarc_email and cfg.myarc_password) if can_fetch else False,
+            "myarc_configured": bool(cfg.myarc_email and cfg.myarc_password)
+            if can_fetch
+            else False,
             "myarc_cooldown_until": cooldown.isoformat() if cooldown else None,
             "stats": db.get_summary_stats(user["id"]),
             "months": db.list_months(user["id"]),
@@ -534,13 +549,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Ride not found.")
         sugg = ride.get("suggested_exit")
         if not sugg:
-            raise HTTPException(status_code=400, detail="No exit suggestion available for this ride.")
+            raise HTTPException(
+                status_code=400, detail="No exit suggestion available for this ride."
+            )
         try:
             start = dt.datetime.fromisoformat(ride["start_time"] or "")
             end_time = (start + dt.timedelta(seconds=sugg["duration_seconds"])).isoformat()
         except (TypeError, ValueError, OverflowError) as exc:
             raise InvalidEdit(
-                "This ride's start time is invalid; fix the start time before applying a suggestion."
+                "This ride's start time is invalid; "
+                "fix the start time before applying a suggestion."
             ) from exc
         updated = db.update_ride(
             user["id"],
@@ -698,7 +716,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 f"Legacy import ({file.filename}): {stats.imported} imported, "
                 f"{stats.skipped_duplicates} duplicates skipped, "
                 f"{stats.flagged_incomplete} incomplete, {stats.flagged_review} need review"
-                + (f", {stats.corrections_applied} corrections applied" if stats.corrections_applied else "")
+                + (
+                    f", {stats.corrections_applied} corrections applied"
+                    if stats.corrections_applied
+                    else ""
+                )
                 + "".join(f"\nSkipped: {error}" for error in stats.errors)
             )
             run = db.finish_sync_run(
@@ -717,4 +739,3 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=f"Legacy import failed: {exc}") from exc
 
     return app
-

@@ -1,4 +1,4 @@
-"""Google OAuth2 (OIDC + PKCE) authentication with strict email allowlist and signed session cookies."""
+"""Google OAuth2 (OIDC + PKCE) auth with strict email allowlist and signed session cookies."""
 
 from __future__ import annotations
 
@@ -50,7 +50,10 @@ class AuthManager:
         if not self.settings.google_oauth_configured:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Google OAuth is not configured on this server (missing GOOGLE_CLIENT_ID/SECRET).",
+                detail=(
+                    "Google OAuth is not configured on this server "
+                    "(missing GOOGLE_CLIENT_ID/SECRET)."
+                ),
             )
 
         state = secrets.token_urlsafe(24)
@@ -58,9 +61,7 @@ class AuthManager:
         digest = hashlib.sha256(code_verifier.encode("ascii")).digest()
         code_challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
 
-        packed_state = self.state_signer.dumps(
-            {"state": state, "verifier": code_verifier}
-        )
+        packed_state = self.state_signer.dumps({"state": state, "verifier": code_verifier})
         response.set_cookie(
             key=OAUTH_STATE_COOKIE,
             value=packed_state,
@@ -89,12 +90,16 @@ class AuthManager:
         """Verifies state cookie, exchanges code with Google, enforces allowlist, upserts user."""
         raw_state_cookie = request.cookies.get(OAUTH_STATE_COOKIE)
         if not raw_state_cookie:
-            raise HTTPException(status_code=400, detail="Missing OAuth state cookie. Please try signing in again.")
+            raise HTTPException(
+                status_code=400, detail="Missing OAuth state cookie. Please try signing in again."
+            )
 
         try:
             saved = self.state_signer.loads(raw_state_cookie, max_age=OAUTH_STATE_MAX_AGE_SECONDS)
         except (BadSignature, SignatureExpired) as exc:
-            raise HTTPException(status_code=400, detail="Expired or invalid OAuth state. Please retry.") from exc
+            raise HTTPException(
+                status_code=400, detail="Expired or invalid OAuth state. Please retry."
+            ) from exc
 
         if not secrets.compare_digest(saved.get("state", ""), state):
             raise HTTPException(status_code=400, detail="OAuth state mismatch.")
@@ -115,7 +120,9 @@ class AuthManager:
                 raise HTTPException(status_code=401, detail="Google token exchange failed.")
             access_token = token_resp.json().get("access_token")
             if not access_token:
-                raise HTTPException(status_code=401, detail="Google did not return an access token.")
+                raise HTTPException(
+                    status_code=401, detail="Google did not return an access token."
+                )
 
             info_resp = await client.get(
                 GOOGLE_USERINFO_URL,
@@ -222,6 +229,9 @@ class AuthManager:
         if not self.is_myarc_owner(user):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="Server-side myarc.ca sync is restricted to the portal owner. Please upload your Arc CSV instead.",
+                detail=(
+                    "Server-side myarc.ca sync is restricted to the portal owner. "
+                    "Please upload your Arc CSV instead."
+                ),
             )
         return user

@@ -159,10 +159,7 @@ def test_widget_token_auth_and_payload(tmp_path: Path):
 
     # Wrong token rejected
     assert client.get("/api/widget?token=wrong").status_code == 401
-    assert (
-        client.get("/api/widget", headers={"Authorization": "Bearer wrong"}).status_code
-        == 401
-    )
+    assert client.get("/api/widget", headers={"Authorization": "Bearer wrong"}).status_code == 401
 
     # Query token accepted
     resp = client.get("/api/widget?days=5&token=secret-widget-tok")

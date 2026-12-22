@@ -6,7 +6,12 @@ import datetime as dt
 from pathlib import Path
 from unittest.mock import patch
 
-from app.gtfs import build_patterns_data, get_cache_status, load_all_patterns, load_timetable_archive
+from app.gtfs import (
+    build_patterns_data,
+    get_cache_status,
+    load_all_patterns,
+    load_timetable_archive,
+)
 from app.transit import (
     RoutePattern,
     build_lrt_patterns,
@@ -19,7 +24,9 @@ from tests.gtfs_fixture import write_fake_gtfs_zip
 
 def test_normalize_stop_name():
     assert normalize_stop_name("University Transit Centre Bay B") == "university transit centre"
-    assert normalize_stop_name("  107\xa0Street  &  Jasper Avenue  ") == "107 street & jasper avenue"
+    assert (
+        normalize_stop_name("  107\xa0Street  &  Jasper Avenue  ") == "107 street & jasper avenue"
+    )
     assert normalize_stop_name("Bay Enterprise Square Station") == "bay enterprise square station"
 
 
@@ -39,15 +46,21 @@ def test_strict_entry_before_exit_and_loop_routes():
 
 
 def test_mode_aware_matching_prefers_lrt_or_bus():
-    bus = RoutePattern.create("5", "Coliseum", ["Corona Station", "University Station"], is_lrt=False)
+    bus = RoutePattern.create(
+        "5", "Coliseum", ["Corona Station", "University Station"], is_lrt=False
+    )
     patterns = [bus, *build_lrt_patterns()]
 
-    lrt_matches = find_matching_routes("Corona Station", "University Station", patterns, is_lrt=True)
+    lrt_matches = find_matching_routes(
+        "Corona Station", "University Station", patterns, is_lrt=True
+    )
     assert ("Capital Line", "Century Park") in lrt_matches
     assert ("Metro Line", "Health Sciences") in lrt_matches
     assert ("5", "Coliseum") not in lrt_matches
 
-    bus_matches = find_matching_routes("Corona Station", "University Station", patterns, is_lrt=False)
+    bus_matches = find_matching_routes(
+        "Corona Station", "University Station", patterns, is_lrt=False
+    )
     assert bus_matches == [("5", "Coliseum")]
 
 
@@ -157,4 +170,3 @@ def test_gtfs_archive_preserves_old_timetables_and_matches_by_date(tmp_path: Pat
     assert find_matching_routes(
         "124 Street & 109A Avenue", "107 Street & Jasper Avenue", old_patterns, is_lrt=False
     ) == [("55", "Downtown")]
-

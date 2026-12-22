@@ -16,7 +16,7 @@ from app.transit import normalize_stop_name
 
 
 def utc_now_iso() -> str:
-    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+    return dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
 
 
 def make_raw_tap_key(
@@ -235,9 +235,7 @@ class Database:
         norm_email = email.strip().lower()
         now = utc_now_iso()
         with self.connection() as conn:
-            row = conn.execute(
-                "SELECT * FROM users WHERE email = ?", (norm_email,)
-            ).fetchone()
+            row = conn.execute("SELECT * FROM users WHERE email = ?", (norm_email,)).fetchone()
             if row:
                 conn.execute(
                     """
@@ -249,9 +247,7 @@ class Database:
                     """,
                     (google_sub, display_name, display_name, now, row["id"]),
                 )
-                updated = conn.execute(
-                    "SELECT * FROM users WHERE id = ?", (row["id"],)
-                ).fetchone()
+                updated = conn.execute("SELECT * FROM users WHERE id = ?", (row["id"],)).fetchone()
                 return dict(updated)
             cur = conn.execute(
                 """
@@ -260,9 +256,7 @@ class Database:
                 """,
                 (norm_email, google_sub, display_name or norm_email.split("@")[0], now, now),
             )
-            created = conn.execute(
-                "SELECT * FROM users WHERE id = ?", (cur.lastrowid,)
-            ).fetchone()
+            created = conn.execute("SELECT * FROM users WHERE id = ?", (cur.lastrowid,)).fetchone()
             return dict(created)
 
     def get_user_by_id(self, user_id: int) -> dict[str, Any] | None:
@@ -419,9 +413,7 @@ class Database:
                     now,
                 ),
             )
-            row = conn.execute(
-                "SELECT * FROM rides WHERE id = ?", (cur.lastrowid,)
-            ).fetchone()
+            row = conn.execute("SELECT * FROM rides WHERE id = ?", (cur.lastrowid,)).fetchone()
             return _row_to_ride_dict(row)
 
     def save_ride(self, ride: dict[str, Any]) -> dict[str, Any]:
@@ -455,9 +447,7 @@ class Database:
             ride = self.get_ride(user_id, ride_id)
             return self.save_ride(edited(ride, changes)) if ride else None
 
-    def soft_delete_ride(
-        self, user_id: int, ride_id: int, note: str = ""
-    ) -> dict[str, Any] | None:
+    def soft_delete_ride(self, user_id: int, ride_id: int, note: str = "") -> dict[str, Any] | None:
         """Hides a ride but keeps everything else about it, so that restoring brings it all back."""
         with self.batch():
             ride = self.get_ride(user_id, ride_id)
@@ -493,7 +483,10 @@ class Database:
             clauses.append("status != 'deleted'")
 
         order_sql = "DESC" if order_desc else "ASC"
-        sql = f"SELECT * FROM rides WHERE {' AND '.join(clauses)} ORDER BY start_time {order_sql}, id {order_sql}"
+        sql = (
+            f"SELECT * FROM rides WHERE {' AND '.join(clauses)} "
+            f"ORDER BY start_time {order_sql}, id {order_sql}"
+        )
         with self.connection() as conn:
             rows = conn.execute(sql, params).fetchall()
             return [_row_to_ride_dict(r) for r in rows]
@@ -525,7 +518,13 @@ class Database:
                 SELECT substr(start_time, 1, 7) AS month,
                        COUNT(*) AS total_rides,
                        SUM(CASE WHEN status = 'confirmed' THEN 1 ELSE 0 END) AS confirmed_rides,
-                       SUM(CASE WHEN status IN ('needs_disambiguation', 'needs_review', 'incomplete') THEN 1 ELSE 0 END) AS pending_rides
+                       SUM(
+                           CASE
+                               WHEN status IN ('needs_disambiguation', 'needs_review', 'incomplete')
+                               THEN 1
+                               ELSE 0
+                           END
+                       ) AS pending_rides
                 FROM rides
                 WHERE user_id = ? AND status != 'deleted'
                 GROUP BY substr(start_time, 1, 7)
@@ -571,7 +570,9 @@ class Database:
                 SELECT
                     COUNT(*) AS total_rides,
                     SUM(CASE WHEN status = 'confirmed' THEN 1 ELSE 0 END) AS confirmed_count,
-                    SUM(CASE WHEN status = 'needs_disambiguation' THEN 1 ELSE 0 END) AS disambiguation_count,
+                    SUM(
+                        CASE WHEN status = 'needs_disambiguation' THEN 1 ELSE 0 END
+                    ) AS disambiguation_count,
                     SUM(CASE WHEN status = 'needs_review' THEN 1 ELSE 0 END) AS review_count,
                     SUM(CASE WHEN status = 'incomplete' THEN 1 ELSE 0 END) AS incomplete_count,
                     SUM(CASE WHEN status = 'deleted' THEN 1 ELSE 0 END) AS deleted_count,
@@ -603,6 +604,7 @@ class Database:
                 """,
                 (user_id, utc_now_iso(), trigger_type, date_from, date_to, source_name),
             )
+            assert cur.lastrowid is not None
             return int(cur.lastrowid)
 
     def finish_sync_run(
@@ -646,9 +648,7 @@ class Database:
                     run_id,
                 ),
             )
-            row = conn.execute(
-                "SELECT * FROM sync_runs WHERE id = ?", (run_id,)
-            ).fetchone()
+            row = conn.execute("SELECT * FROM sync_runs WHERE id = ?", (run_id,)).fetchone()
             return dict(row)
 
     def list_sync_runs(self, user_id: int, limit: int = 20) -> list[dict[str, Any]]:
@@ -681,4 +681,3 @@ class Database:
                 (now, msg, msg),
             )
             return int(cur.rowcount)
-

@@ -60,18 +60,31 @@ def test_committed_patterns_bundle_validates_even_if_ets_drops_route_4():
 def test_github_pages_deploy_uses_offline_timetable_and_weekly_refresh_runs_tests():
     tests_yml = (REPO_ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
     assert "build_demo_data.py --offline" in tests_yml
+    assert "requirements-dev.lock" in tests_yml
+    assert "ruff check" in tests_yml
+    assert "mypy" in tests_yml
 
     refresh_yml = (REPO_ROOT / ".github" / "workflows" / "refresh-gtfs.yml").read_text(
         encoding="utf-8"
     )
     assert "schedule:" in refresh_yml
+    assert "requirements-dev.lock" in refresh_yml
     assert "pytest" in refresh_yml
     assert "node --test demo/tests/*.test.mjs" in refresh_yml
     assert "gh pr create" in refresh_yml
 
+    for wf_path in (REPO_ROOT / ".github" / "workflows").glob("*.yml"):
+        wf_text = wf_path.read_text(encoding="utf-8")
+        uses = re.findall(r"^\s*-?\s*uses:\s*([^\s#]+)", wf_text, flags=re.MULTILINE)
+        assert uses, f"Expected uses: entries in {wf_path.name}"
+        for ref in uses:
+            assert re.fullmatch(r"[^@]+@[0-9a-f]{40}", ref), (
+                f"Unpinned GitHub Action '{ref}' in {wf_path.name}"
+            )
+
 
 def test_no_personal_identifiers_or_secrets_in_public_demo_or_tracked_configs():
-    # General checks: no personal webmail addresses, OAuth/API key prefixes, or non-RFC-5737 bare IPs
+    # No personal webmail addresses, OAuth/API key prefixes, or non-RFC-5737 bare IPs
     forbidden_patterns = [
         r"[A-Za-z0-9._%+-]+@(?:gmail|yahoo|hotmail|outlook|icloud)\.com",
         r"GOCSPX-",  # Google OAuth client secret prefix
@@ -93,13 +106,10 @@ def test_no_personal_identifiers_or_secrets_in_public_demo_or_tracked_configs():
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
         match = combined_re.search(text)
-        assert match is None, (
-            f"Found personal email or secret pattern '{match.group(0)}' in {path.relative_to(REPO_ROOT)}"
-        )
+        rel = path.relative_to(REPO_ROOT)
+        assert match is None, f"Found personal email or secret pattern '{match.group(0)}' in {rel}"
         for ip_match in ipv4_re.finditer(text):
             ip = ip_match.group(1)
-            # Ignore version-like numbers in bus_patterns.json if any, check real dotted quads in docs/config/UI
+            # Ignore version-like numbers in bus_patterns.json; check dotted quads in docs/config/UI
             if path.name != "bus_patterns.json":
-                assert ip in allowed_doc_ips, (
-                    f"Found non-documentation IPv4 '{ip}' in {path.relative_to(REPO_ROOT)}"
-                )
+                assert ip in allowed_doc_ips, f"Found non-documentation IPv4 '{ip}' in {rel}"

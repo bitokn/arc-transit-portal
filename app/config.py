@@ -12,7 +12,6 @@ from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 
-
 # Older copies of .env.example shipped this value, so anyone can sign sessions with it.
 PUBLISHED_PLACEHOLDER_SECRET = "change-me-to-a-long-random-string"
 MIN_SECRET_LENGTH = 32
@@ -108,9 +107,7 @@ def load_settings(env_file: str | Path | None = None) -> Settings:
 
     data_dir = Path(os.environ.get("DATA_DIR", "./data")).resolve()
     db_path = Path(os.environ.get("DB_PATH", str(data_dir / "bus_tracker.db"))).resolve()
-    gtfs_cache_dir = Path(
-        os.environ.get("GTFS_CACHE_DIR", str(data_dir / "gtfs_cache"))
-    ).resolve()
+    gtfs_cache_dir = Path(os.environ.get("GTFS_CACHE_DIR", str(data_dir / "gtfs_cache"))).resolve()
 
     base_url = os.environ.get("BASE_URL", "http://127.0.0.1:8080").rstrip("/")
     secret = _load_secret(base_url)
@@ -123,10 +120,14 @@ def load_settings(env_file: str | Path | None = None) -> Settings:
         )
 
     widget_token = os.environ.get("WIDGET_TOKEN", "").strip()
-    if widget_token and len(widget_token) < MIN_WIDGET_TOKEN_LENGTH and not is_loopback_url(base_url):
+    if (
+        widget_token
+        and len(widget_token) < MIN_WIDGET_TOKEN_LENGTH
+        and not is_loopback_url(base_url)
+    ):
         raise ConfigError(
-            f"WIDGET_TOKEN must be a random value of at least {MIN_WIDGET_TOKEN_LENGTH} characters: "
-            "anyone who guesses it sees your recent rides. "
+            f"WIDGET_TOKEN must be a random value of at least {MIN_WIDGET_TOKEN_LENGTH} "
+            "characters: anyone who guesses it sees your recent rides. "
             'Generate one: python3 -c "import secrets; print(secrets.token_urlsafe(32))"'
         )
 
@@ -148,9 +149,7 @@ def load_settings(env_file: str | Path | None = None) -> Settings:
         myarc_owner_emails=owner_emails,
         myarc_email=os.environ.get("MYARC_EMAIL", "").strip(),
         myarc_password=os.environ.get("MYARC_PASSWORD", "").strip(),
-        myarc_lockout_cooldown_minutes=int(
-            os.environ.get("MYARC_LOCKOUT_COOLDOWN_MINUTES", "30")
-        ),
+        myarc_lockout_cooldown_minutes=int(os.environ.get("MYARC_LOCKOUT_COOLDOWN_MINUTES", "30")),
         allow_dev_auth=allow_dev_auth,
         dev_auth_email=os.environ.get("DEV_AUTH_EMAIL", "dev@localhost").strip().lower(),
         widget_token=widget_token,

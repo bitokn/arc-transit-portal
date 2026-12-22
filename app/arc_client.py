@@ -61,7 +61,8 @@ def extract_form_fields(html: str, required_field: str) -> dict[str, str]:
                 if inp.get("name")
             }
     raise ArcFetchError(
-        f"myarc.ca page is missing expected field '{required_field}'; the site markup may have changed."
+        f"myarc.ca page is missing expected field '{required_field}'; "
+        "the site markup may have changed."
     )
 
 
@@ -115,7 +116,8 @@ def find_card_history_links(overview_html: str) -> list[str]:
             links.append(href)
     if not links:
         raise ArcFetchError(
-            "No Arc card transaction-history link found on account overview; the site may have changed."
+            "No Arc card transaction-history link found on account overview; "
+            "the site may have changed."
         )
     return links
 
@@ -214,7 +216,9 @@ def fetch_arc_exports(
         exports: list[tuple[str, bytes]] = []
         for href in card_hrefs:
             export_html = open_export_page(sess, overview_html, base_url=base_url, card_href=href)
-            exports.append(download_export_csv(sess, export_html, start, end, export_url=export_url))
+            exports.append(
+                download_export_csv(sess, export_html, start, end, export_url=export_url)
+            )
         return exports
     finally:
         if own_session:

@@ -107,9 +107,7 @@ def _import_row(db: Database, user_id: int, row: dict[str, str], stats: ImportSt
         review_reason = "suspicious_stop"
 
     service_type = (
-        "ETS LRT"
-        if eff_route in {"Capital Line", "Metro Line", "Valley Line"}
-        else "ETS Local"
+        "ETS LRT" if eff_route in {"Capital Line", "Metro Line", "Valley Line"} else "ETS Local"
     )
 
     db.insert_ride(
@@ -200,7 +198,15 @@ def import_corrections_csv(db: Database, user_id: int, raw_bytes: bytes) -> Impo
                 stats.corrections_applied += 1
                 continue
 
-            names = ("route", "direction", "entry_stop", "exit_stop", "start_time", "end_time", "note")
+            names = (
+                "route",
+                "direction",
+                "entry_stop",
+                "exit_stop",
+                "start_time",
+                "end_time",
+                "note",
+            )
             changes = {name: _clean(row.get(name)) for name in names if _clean(row.get(name))}
             try:
                 db.update_ride(

@@ -26,15 +26,21 @@ class HistoricalAnalyzer:
         # (norm_entry, norm_exit) -> Counter[(route, dir)]
         self.pair_counts: dict[tuple[str, str], Counter[tuple[str, str]]] = defaultdict(Counter)
         # (norm_entry, norm_exit, hour) -> Counter[(route, dir)]
-        self.pair_hour_counts: dict[tuple[str, str, int], Counter[tuple[str, str]]] = defaultdict(Counter)
+        self.pair_hour_counts: dict[tuple[str, str, int], Counter[tuple[str, str]]] = defaultdict(
+            Counter
+        )
         # (norm_entry, norm_exit, weekday) -> Counter[(route, dir)]
-        self.pair_weekday_counts: dict[tuple[str, str, int], Counter[tuple[str, str]]] = defaultdict(Counter)
+        self.pair_weekday_counts: dict[tuple[str, str, int], Counter[tuple[str, str]]] = (
+            defaultdict(Counter)
+        )
         # Global frequency per (route, dir)
         self.route_counts: Counter[tuple[str, str]] = Counter()
 
         # For missing exit tap suggestions:
         # (norm_entry, hour) -> list[(route, direction, exit_stop, duration_seconds)]
-        self.exit_by_stop_hour: dict[tuple[str, int], list[tuple[str, str, str, int]]] = defaultdict(list)
+        self.exit_by_stop_hour: dict[tuple[str, int], list[tuple[str, str, str, int]]] = (
+            defaultdict(list)
+        )
         # norm_entry -> list[(route, direction, exit_stop, duration_seconds)]
         self.exit_by_stop: dict[str, list[tuple[str, str, str, int]]] = defaultdict(list)
 
@@ -51,7 +57,18 @@ class HistoricalAnalyzer:
             start_str = r.get("start_time")
             duration_sec = r.get("duration_seconds")
 
-            if not all([route, direction, entry_stop, exit_stop, start_str]):
+            if not (
+                isinstance(route, str)
+                and route
+                and isinstance(direction, str)
+                and direction
+                and isinstance(entry_stop, str)
+                and entry_stop
+                and isinstance(exit_stop, str)
+                and exit_stop
+                and isinstance(start_str, str)
+                and start_str
+            ):
                 continue
             if any("Unknown" in str(v) for v in (route, direction, entry_stop, exit_stop)):
                 continue
@@ -94,18 +111,15 @@ class HistoricalAnalyzer:
             rd = (route, direction)
             pair_hits = self.pair_counts[(norm_entry, norm_exit)][rd]
             hour_hits = sum(
-                self.pair_hour_counts[(norm_entry, norm_exit, h)][rd]
-                for h in hours_window
+                self.pair_hour_counts[(norm_entry, norm_exit, h)][rd] for h in hours_window
             )
             weekday_hits = self.pair_weekday_counts[(norm_entry, norm_exit, weekday)][rd]
             global_hits = self.route_counts[rd]
 
-            # Weighted score: same stop pair + time window dominates, then weekday, then general pair, then overall route usage
+            # Weighted score: same stop pair + time window dominates, then weekday,
+            # then general pair, then overall route usage.
             score = (
-                pair_hits * 10.0
-                + hour_hits * 5.0
-                + weekday_hits * 3.0
-                + min(global_hits, 50) * 0.1
+                pair_hits * 10.0 + hour_hits * 5.0 + weekday_hits * 3.0 + min(global_hits, 50) * 0.1
             )
 
             reason_parts = []
@@ -129,10 +143,8 @@ class HistoricalAnalyzer:
         scored.sort(key=lambda x: x[0])
         return [item for _, item in scored]
 
-    def suggest_exit(
-        self, entry_stop: str, start_time: dt.datetime
-    ) -> dict[str, Any] | None:
-        """Suggests the most frequent (route, direction, exit_stop, median_duration) for an entry."""
+    def suggest_exit(self, entry_stop: str, start_time: dt.datetime) -> dict[str, Any] | None:
+        """Suggests the most frequent (route, direction, exit_stop, median_duration) for entry."""
         norm_entry = normalize_stop_name(entry_stop)
         hour = start_time.hour
         candidates: list[tuple[str, str, str, int]] = []

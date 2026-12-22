@@ -27,7 +27,7 @@ Access it from any device where you are signed into Google to run `transit` sync
 
 ```bash
 python3 -m venv .venv
-.venv/bin/pip install -r requirements-dev.txt
+.venv/bin/pip install -r requirements-dev.lock
 cp .env.example .env
 ```
 
@@ -39,10 +39,12 @@ DEV_AUTH_EMAIL=you@example.com
 BASE_URL=http://127.0.0.1:8080
 ```
 
-Run the server and tests:
+Run the server, linter, type checker, and tests:
 
 ```bash
 .venv/bin/uvicorn --factory app.main:create_app --reload --port 8080
+.venv/bin/ruff check app scripts tests
+.venv/bin/mypy
 .venv/bin/pytest
 ```
 

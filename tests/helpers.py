@@ -27,7 +27,9 @@ _DESCRIPTIONS = {
 }
 
 
-def tap(time: str, kind: str, stop: str, *, day: str = "Jan-15-2030", service: str = "ETS Local") -> str:
+def tap(
+    time: str, kind: str, stop: str, *, day: str = "Jan-15-2030", service: str = "ETS Local"
+) -> str:
     """One Arc CSV row. Rows go newest first, as myarc.ca exports them."""
     return f"{day},{time},Usage,{_DESCRIPTIONS[kind]},{stop},ETS,{service},Pass,,\n"
 
@@ -63,7 +65,9 @@ def make_settings(tmp_path: Path, **overrides: Any) -> Settings:
 
 
 def signed_in_client(tmp_path: Path, **overrides: Any) -> TestClient:
-    client = TestClient(create_app(make_settings(tmp_path, **overrides)), raise_server_exceptions=False)
+    client = TestClient(
+        create_app(make_settings(tmp_path, **overrides)), raise_server_exceptions=False
+    )
     assert client.post("/auth/dev-login").status_code == 200
     return client
 

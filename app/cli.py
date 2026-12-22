@@ -25,7 +25,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_imp = sub.add_parser("import-legacy", help="Import legacy JSON bundle, month CSV, or corrections.csv")
+    p_imp = sub.add_parser(
+        "import-legacy", help="Import legacy JSON bundle, month CSV, or corrections.csv"
+    )
     p_imp.add_argument("file", type=Path, help="Path to legacy JSON or CSV file")
     p_imp.add_argument("--email", required=True, help="Owner Google email for the DB user")
     p_imp.add_argument(

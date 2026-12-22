@@ -131,7 +131,8 @@ def test_S7_pre_upgrade_cookie_without_version_survives_until_sign_out(tmp_path:
 
     # Signing out revokes the legacy cookie too, and signing back in works normally.
     assert client.post("/auth/logout").status_code == 200
-    assert TestClient(app, cookies={SESSION_COOKIE: legacy_token}).get("/api/rides").status_code == 401
+    assert (
+        TestClient(app, cookies={SESSION_COOKIE: legacy_token}).get("/api/rides").status_code == 401
+    )
     assert client.post("/auth/dev-login").status_code == 200
     assert client.get("/api/rides").status_code == 200
-

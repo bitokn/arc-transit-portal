@@ -23,6 +23,7 @@ def _make_stage(tmp_path: Path) -> Path:
     shutil.copytree(REPO_ROOT / "app", stage / "app")
     shutil.copytree(REPO_ROOT / "deploy", stage / "deploy")
     shutil.copy(REPO_ROOT / "requirements.txt", stage / "requirements.txt")
+    shutil.copy(REPO_ROOT / "requirements.lock", stage / "requirements.lock")
     return stage
 
 

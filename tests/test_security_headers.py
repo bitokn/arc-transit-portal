@@ -1,4 +1,4 @@
-"""Browser defense-in-depth headers, disabled API explorer, and zero third-party asset loads (S8)."""
+"""Browser defense-in-depth headers, disabled API explorer, and local-only assets (S8)."""
 
 from __future__ import annotations
 

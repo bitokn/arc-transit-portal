@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from app.config import Settings
 from app.main import create_app
 from tests.gtfs_fixture import write_fake_gtfs_zip
+from tests.helpers import SHARED_A, SHARED_B, STOP_A, STOP_B, arc_csv, tap
 
 
 def _build_test_app(tmp_path: Path, *, allow_dev_auth: bool = True):
@@ -57,17 +58,16 @@ def test_full_portal_workflow(tmp_path: Path):
     assert me["user"]["email"] == "owner@example.com"
 
     # Upload an Arc CSV containing one unambiguous ride (5) and one ambiguous ride (7 vs 901)
-    arc_csv = (
-        "Date,Time,Action,Description,Location,Agency,Service Type,Product,Amount,Balance\n"
-        "Jan-15-2030,09:20 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,\n"
-        "Jan-15-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,\n"
-        "Jan-15-2030,08:58 AM,Usage,Pass Use On Exit,107 Street & Jasper Avenue,ETS,ETS Local,Pass,,\n"
-        "Jan-15-2030,08:45 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,\n"
-    ).encode("utf-8")
+    upload_bytes = arc_csv(
+        tap("09:20 AM", "exit", SHARED_B),
+        tap("09:05 AM", "entry", SHARED_A),
+        tap("08:58 AM", "exit", STOP_B),
+        tap("08:45 AM", "entry", STOP_A),
+    )
 
     res = client.post(
         "/api/sync/upload",
-        files={"file": ("arc_sample.csv", arc_csv, "text/csv")},
+        files={"file": ("arc_sample.csv", upload_bytes, "text/csv")},
     )
     assert res.status_code == 200
     run = res.json()["run"]
@@ -148,4 +148,3 @@ def test_apply_suggestion_rejects_empty_and_overflowing_start_time(tmp_path: Pat
         resp = client.post(f"/api/rides/{ride['id']}/apply-suggestion")
         assert resp.status_code == 422, (bad_start, resp.text)
         assert "start time" in resp.json()["detail"].lower()
-

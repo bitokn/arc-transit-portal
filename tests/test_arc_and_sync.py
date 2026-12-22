@@ -4,13 +4,11 @@ from __future__ import annotations
 
 import datetime as dt
 from pathlib import Path
-
 from unittest.mock import patch
 
 import pytest
 
 from app.arc_client import (
-    ArcAuthError,
     DATE_FROM_FIELD,
     DATE_TO_FIELD,
     EXPORT_BUTTON,
@@ -18,6 +16,7 @@ from app.arc_client import (
     LOGIN_BUTTON,
     PASSWORD_FIELD,
     USERNAME_FIELD,
+    ArcAuthError,
     fetch_arc_export,
     fetch_arc_exports,
     find_card_history_links,
@@ -35,6 +34,7 @@ from app.sync_service import (
     run_arc_fetch_sync,
 )
 from tests.gtfs_fixture import write_fake_gtfs_zip
+from tests.helpers import ARC_HEADER, SHARED_A, SHARED_B, STOP_A, STOP_B, arc_csv, tap
 
 
 class _FakeResponse:
@@ -71,7 +71,9 @@ class _FakeSession:
         if data.get("__EVENTTARGET") == LOGIN_BUTTON:
             if self.reject_login:
                 return _FakeResponse(f'<form><input name="{USERNAME_FIELD}"></form>')
-            return _FakeResponse('<a href="/customer-login/manage-gopass/transaction-history?card=12345">Card</a>')
+            return _FakeResponse(
+                '<a href="/customer-login/manage-gopass/transaction-history?card=12345">Card</a>'
+            )
         if data.get("__EVENTTARGET") == EXPORT_LINK:
             return _FakeResponse(
                 f'<form><input name="__VIEWSTATE" value="vs3">'
@@ -80,9 +82,10 @@ class _FakeSession:
             )
         if data.get("__EVENTTARGET") == EXPORT_BUTTON:
             csv_body = (
-                "\ufeffDate,Time,Action,Description,Location,Agency,Service Type,Product,Amount,Balance\n"
-                "Jan-15-2030,08:58 AM,Usage,Pass Use On Exit,107 Street & Jasper Avenue,ETS,ETS Local,Pass,,\n"
-                "Jan-15-2030,08:45 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,\n"
+                "\ufeff"
+                + ARC_HEADER
+                + tap("08:58 AM", "exit", STOP_B)
+                + tap("08:45 AM", "entry", STOP_A)
             )
             return _FakeResponse(
                 content=csv_body.encode("utf-8"),
@@ -136,11 +139,10 @@ def test_myarc_webforms_fetch_and_rejection():
 
 
 def test_midnight_crossing_pairing():
-    csv_bytes = (
-        "Date,Time,Action,Description,Location,Agency,Service Type,Product,Amount,Balance\n"
-        "Jan-16-2030,12:12 AM,Usage,Pass Use On Exit,107 Street & Jasper Avenue,ETS,ETS Local,Pass,,\n"
-        "Jan-15-2030,11:52 PM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,\n"
-    ).encode("utf-8")
+    csv_bytes = arc_csv(
+        tap("12:12 AM", "exit", STOP_B, day="Jan-16-2030"),
+        tap("11:52 PM", "entry", STOP_A, day="Jan-15-2030"),
+    )
     taps = parse_arc_csv_bytes(csv_bytes)
     paired, warnings = pair_taps(taps)
     assert not warnings
@@ -178,14 +180,13 @@ def test_sync_disambiguation_history_ranking_and_in_place_upgrade(tmp_path: Path
         )
 
     # First sync: one ambiguous ride (7 vs 901), one in-progress ride (no exit), one bad GPS ride
-    csv1 = (
-        "Date,Time,Action,Description,Location,Agency,Service Type,Product,Amount,Balance\n"
-        "Jan-15-2030,09:30 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,\n"
-        "Jan-15-2030,09:05 AM,Usage,Pass Use On Exit,RSFS Default Location,ETS,ETS Local,Pass,,\n"
-        "Jan-15-2030,08:50 AM,Usage,Pass Use On Entry,RSFS Default Location,ETS,ETS Local,Pass,,\n"
-        "Jan-15-2030,08:26 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,\n"
-        "Jan-15-2030,08:14 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,\n"
-    ).encode("utf-8")
+    csv1 = arc_csv(
+        tap("09:30 AM", "entry", STOP_A),
+        tap("09:05 AM", "exit", "RSFS Default Location"),
+        tap("08:50 AM", "entry", "RSFS Default Location"),
+        tap("08:26 AM", "exit", SHARED_B),
+        tap("08:14 AM", "entry", SHARED_A),
+    )
 
     run1 = ingest_arc_csv(
         db,
@@ -213,15 +214,14 @@ def test_sync_disambiguation_history_ranking_and_in_place_upgrade(tmp_path: Path
     db.soft_delete_ride(user["id"], bad["id"], note="GPS glitch")
 
     # Second sync: exit arrives for the 09:30 AM ride, plus overlapping earlier rides
-    csv2 = (
-        "Date,Time,Action,Description,Location,Agency,Service Type,Product,Amount,Balance\n"
-        "Jan-15-2030,09:42 AM,Usage,Pass Use On Exit,107 Street & Jasper Avenue,ETS,ETS Local,Pass,,\n"
-        "Jan-15-2030,09:30 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,\n"
-        "Jan-15-2030,09:05 AM,Usage,Pass Use On Exit,RSFS Default Location,ETS,ETS Local,Pass,,\n"
-        "Jan-15-2030,08:50 AM,Usage,Pass Use On Entry,RSFS Default Location,ETS,ETS Local,Pass,,\n"
-        "Jan-15-2030,08:26 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,\n"
-        "Jan-15-2030,08:14 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,\n"
-    ).encode("utf-8")
+    csv2 = arc_csv(
+        tap("09:42 AM", "exit", STOP_B),
+        tap("09:30 AM", "entry", STOP_A),
+        tap("09:05 AM", "exit", "RSFS Default Location"),
+        tap("08:50 AM", "entry", "RSFS Default Location"),
+        tap("08:26 AM", "exit", SHARED_B),
+        tap("08:14 AM", "entry", SHARED_A),
+    )
 
     run2 = ingest_arc_csv(
         db,
@@ -253,28 +253,38 @@ def test_time_shift_detector_blocks_plus_one_hour_duplicates(tmp_path: Path):
     user = db.upsert_user("owner@example.com")
     patterns, _ = load_all_patterns(settings.gtfs_cache_dir, today=dt.date(2030, 1, 15))
 
-    normal_csv = (
-        "Date,Time,Action,Description,Location,Agency,Service Type,Product,Amount,Balance\n"
-        "Jan-15-2030,05:15 PM,Usage,Pass Use On Exit,107 Street & Jasper Avenue,ETS,ETS Local,Pass,,\n"
-        "Jan-15-2030,05:00 PM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,\n"
-        "Jan-15-2030,08:58 AM,Usage,Pass Use On Exit,107 Street & Jasper Avenue,ETS,ETS Local,Pass,,\n"
-        "Jan-15-2030,08:45 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,\n"
-    ).encode("utf-8")
+    normal_csv = arc_csv(
+        tap("05:15 PM", "exit", STOP_B),
+        tap("05:00 PM", "entry", STOP_A),
+        tap("08:58 AM", "exit", STOP_B),
+        tap("08:45 AM", "entry", STOP_A),
+    )
     r1 = ingest_arc_csv(
-        db, settings, user["id"], normal_csv, trigger_type="arc_upload", source_name="ok.csv", patterns_override=patterns
+        db,
+        settings,
+        user["id"],
+        normal_csv,
+        trigger_type="arc_upload",
+        source_name="ok.csv",
+        patterns_override=patterns,
     )
     assert r1["added_count"] == 2
 
     # Same two rides shifted +1 hour (myarc server-side timezone bug)
-    shifted_csv = (
-        "Date,Time,Action,Description,Location,Agency,Service Type,Product,Amount,Balance\n"
-        "Jan-15-2030,06:15 PM,Usage,Pass Use On Exit,107 Street & Jasper Avenue,ETS,ETS Local,Pass,,\n"
-        "Jan-15-2030,06:00 PM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,\n"
-        "Jan-15-2030,09:58 AM,Usage,Pass Use On Exit,107 Street & Jasper Avenue,ETS,ETS Local,Pass,,\n"
-        "Jan-15-2030,09:45 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,\n"
-    ).encode("utf-8")
+    shifted_csv = arc_csv(
+        tap("06:15 PM", "exit", STOP_B),
+        tap("06:00 PM", "entry", STOP_A),
+        tap("09:58 AM", "exit", STOP_B),
+        tap("09:45 AM", "entry", STOP_A),
+    )
     r2 = ingest_arc_csv(
-        db, settings, user["id"], shifted_csv, trigger_type="arc_upload", source_name="shifted.csv", patterns_override=patterns
+        db,
+        settings,
+        user["id"],
+        shifted_csv,
+        trigger_type="arc_upload",
+        source_name="shifted.csv",
+        patterns_override=patterns,
     )
     assert r2["status"] == "warning"
     assert "+60 minutes" in (r2["error_message"] or "")
@@ -296,13 +306,12 @@ def test_sync_notes_when_bus_rides_fall_outside_timetable_dates(tmp_path: Path):
     user = db.upsert_user("owner@example.com")
 
     # One bus ride from 2029 (outside 2030 timetable) + one LRT ride from 2029 (LRT is unaffected)
-    old_csv = (
-        "Date,Time,Action,Description,Location,Agency,Service Type,Product,Amount,Balance\n"
-        "Oct-15-2029,09:15 AM,Usage,Pass Use On Exit,University Station,ETS,ETS LRT,Pass,,\n"
-        "Oct-15-2029,09:05 AM,Usage,Pass Use On Entry,Corona Station,ETS,ETS LRT,Pass,,\n"
-        "Oct-15-2029,08:58 AM,Usage,Pass Use On Exit,107 Street & Jasper Avenue,ETS,ETS Local,Pass,,\n"
-        "Oct-15-2029,08:45 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,\n"
-    ).encode("utf-8")
+    old_csv = arc_csv(
+        tap("09:15 AM", "exit", "University Station", day="Oct-15-2029", service="ETS LRT"),
+        tap("09:05 AM", "entry", "Corona Station", day="Oct-15-2029", service="ETS LRT"),
+        tap("08:58 AM", "exit", STOP_B, day="Oct-15-2029"),
+        tap("08:45 AM", "entry", STOP_A, day="Oct-15-2029"),
+    )
 
     run = ingest_arc_csv(
         db,
@@ -336,20 +345,20 @@ class _MultiCardFakeSession:
             )
         if "transaction-history?card=" in url:
             self.active_card = url.split("card=", 1)[1]
-            return _FakeResponse(f'<form><input name="__VIEWSTATE" value="vs_{self.active_card}"></form>')
+            return _FakeResponse(
+                f'<form><input name="__VIEWSTATE" value="vs_{self.active_card}"></form>'
+            )
         raise AssertionError(f"Unexpected GET {url}")
 
     def post(self, url: str, data: dict | None = None, timeout: int = 30):
         data = data or {}
         if data.get("__EVENTTARGET") == LOGIN_BUTTON:
             self.login_posts += 1
-            links = "".join(
-                f'<a href="/customer-login/manage-gopass/transaction-history?card={cid}">Card {cid}</a>'
-                for cid in self.card_csvs
-            )
+            base = "/customer-login/manage-gopass/transaction-history"
+            links = "".join(f'<a href="{base}?card={cid}">Card {cid}</a>' for cid in self.card_csvs)
             # Repeat the first card link to verify deduplication
             first_cid = next(iter(self.card_csvs))
-            links += f'<a href="/customer-login/manage-gopass/transaction-history?card={first_cid}">Again</a>'
+            links += f'<a href="{base}?card={first_cid}">Again</a>'
             return _FakeResponse(links)
         if data.get("__EVENTTARGET") == EXPORT_LINK:
             return _FakeResponse(
@@ -361,7 +370,9 @@ class _MultiCardFakeSession:
             assert self.active_card is not None
             return _FakeResponse(
                 content=self.card_csvs[self.active_card].encode("utf-8"),
-                headers={"Content-Disposition": f'attachment; filename="card_{self.active_card}.csv"'},
+                headers={
+                    "Content-Disposition": f'attachment; filename="card_{self.active_card}.csv"'
+                },
             )
         raise AssertionError(f"Unexpected POST {url} {data}")
 
@@ -370,14 +381,11 @@ class _MultiCardFakeSession:
 
 
 def test_myarc_fetches_all_cards_and_pairs_each_card_independently(tmp_path: Path):
-    card1_csv = (
-        "Date,Time,Action,Description,Location,Agency,Service Type,Product,Amount,Balance\n"
-        "Jan-15-2030,08:00 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,\n"
-    )
+    card1_csv = ARC_HEADER + tap("08:00 AM", "entry", STOP_A)
     card2_csv = (
-        "Date,Time,Action,Description,Location,Agency,Service Type,Product,Amount,Balance\n"
-        "Jan-15-2030,08:25 AM,Usage,Pass Use On Exit,University Station,ETS,ETS LRT,Pass,,\n"
-        "Jan-15-2030,08:10 AM,Usage,Pass Use On Entry,Corona Station,ETS,ETS LRT,Pass,,\n"
+        ARC_HEADER
+        + tap("08:25 AM", "exit", "University Station", service="ETS LRT")
+        + tap("08:10 AM", "entry", "Corona Station", service="ETS LRT")
     )
     sess = _MultiCardFakeSession({"111": card1_csv, "222": card2_csv})
     exports = fetch_arc_exports(
@@ -414,5 +422,3 @@ def test_myarc_fetches_all_cards_and_pairs_each_card_independently(tmp_path: Pat
     # Card 2's LRT ride paired cleanly
     assert by_entry["Corona Station"]["exit_stop"] == "University Station"
     assert by_entry["Corona Station"]["status"] == "needs_disambiguation"
-
-

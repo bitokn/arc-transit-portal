@@ -100,7 +100,8 @@ def build_lrt_patterns() -> list[RoutePattern]:
     """Edmonton LRT lines with all passenger stations verified against ETS GTFS 261126_1307.
 
     - Capital Line includes McKernan Belgravia Station and Coliseum Station.
-    - Valley Line includes Muttart Stop, Avonmore Stop, Millbourne Woodvale Stop, and Grey Nuns Stop.
+    - Valley Line includes Muttart Stop, Avonmore Stop, Millbourne Woodvale Stop,
+      and Grey Nuns Stop.
     - Metro Line currently terminates at NAIT Blatchford Market Station (not Blatchford Gate).
     - GTFS spelling variants (Buffalo Crossing Station, NAIT - Blatchford Market Station,
       Churchill Stop) resolve via LRT_STOP_ALIASES.

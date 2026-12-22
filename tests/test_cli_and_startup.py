@@ -56,4 +56,3 @@ def test_Q5_importing_the_app_has_no_side_effects(tmp_path: Path):
     env.pop("DATA_DIR", None)
     subprocess.run([sys.executable, "-c", "import app.main"], cwd=tmp_path, env=env, check=True)
     assert list(tmp_path.iterdir()) == []
-

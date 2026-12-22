@@ -32,8 +32,8 @@ fi
 STAGE_TAR="$(mktemp -t bus-tracker-deploy.XXXXXX.tar.gz)"
 trap 'rm -f "${STAGE_TAR}"' EXIT
 
-echo "==> Packaging app/, requirements.txt, and deploy/ (excluding .env, .db, data/)..."
-tar -czf "${STAGE_TAR}" -C "${REPO_ROOT}" app requirements.txt deploy .env.example
+echo "==> Packaging app/, requirements.lock, requirements.txt, and deploy/ (excluding .env, .db, data/)..."
+tar -czf "${STAGE_TAR}" -C "${REPO_ROOT}" app requirements.lock requirements.txt deploy .env.example
 
 REMOTE_ENV_INCOMING=""
 if [ "${PUSH_ENV}" = true ]; then

@@ -56,7 +56,9 @@ def test_an_unknown_exit_is_filled_in_and_the_route_kept(client: TestClient):
     assert ride["duration_seconds"] == 780
 
 
-UNREADABLE_START = f"901,West Edm Mall,{STOP_A},{STOP_B},15/01/2030 08:45,2030-01-15T08:58:00,,False\n"
+UNREADABLE_START = (
+    f"901,West Edm Mall,{STOP_A},{STOP_B},15/01/2030 08:45,2030-01-15T08:58:00,,False\n"
+)
 CORRECTIONS = (
     "match_entry_stop,match_start_time,route,direction,entry_stop,exit_stop,start_time,end_time,note\n"
     f"{STOP_A},2030-01-15 08:45,901,West Edm Mall,,,,,\n"

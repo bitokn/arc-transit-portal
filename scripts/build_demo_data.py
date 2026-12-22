@@ -2,8 +2,8 @@
 """Builds static GTFS pattern data and deterministic synthetic sample Arc CSV for demo/.
 
 Usage:
-    python3 scripts/build_demo_data.py            # refresh GTFS if reachable (falls back to committed JSON) + generate sample CSV
-    python3 scripts/build_demo_data.py --offline  # skip GTFS network download, verify/use committed bus_patterns.json + generate sample CSV
+    python3 scripts/build_demo_data.py            # refresh GTFS if reachable + generate sample CSV
+    python3 scripts/build_demo_data.py --offline  # verify committed JSON + generate sample CSV
 """
 
 from __future__ import annotations
@@ -21,8 +21,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from app.gtfs import GTFSError, load_all_patterns
-from app.transit import RoutePattern, build_lrt_patterns, find_matching_routes
+from app.gtfs import GTFSError, load_all_patterns  # noqa: E402
+from app.transit import RoutePattern, build_lrt_patterns, find_matching_routes  # noqa: E402
 
 DEMO_DATA_DIR = REPO_ROOT / "demo" / "data"
 PATTERNS_OUT = DEMO_DATA_DIR / "bus_patterns.json"
@@ -57,23 +57,26 @@ def sample_fixture_patterns() -> list[RoutePattern]:
 
 
 def verify_patterns_bundle(data: dict) -> None:
-    """Checks that bus_patterns.json is structurally valid without depending on specific ETS routes."""
+    """Checks bus_patterns.json structure without depending on specific ETS routes."""
     trips = data.get("trips")
     if not isinstance(trips, list) or len(trips) < 100:
-        raise ValueError(
-            f"Expected at least 100 ETS bus patterns in bus_patterns.json, got {len(trips) if isinstance(trips, list) else type(trips).__name__}"
-        )
+        got = len(trips) if isinstance(trips, list) else type(trips).__name__
+        raise ValueError(f"Expected at least 100 ETS bus patterns in bus_patterns.json, got {got}")
     for field in ("feed_start_date", "feed_end_date"):
         raw = str(data.get(field) or "")
         if raw:
             dt.datetime.strptime(raw, "%Y%m%d")
     for idx, trip in enumerate(trips):
-        if not trip.get("route") or not isinstance(trip.get("stops"), list) or len(trip["stops"]) < 2:
+        if (
+            not trip.get("route")
+            or not isinstance(trip.get("stops"), list)
+            or len(trip["stops"]) < 2
+        ):
             raise ValueError(f"Invalid bus pattern entry at index {idx}")
 
 
 def ensure_demo_patterns(*, offline: bool = False, cache_dir: Path | None = None) -> dict:
-    """Writes demo/data/bus_patterns.json from ETS GTFS, falling back to existing snapshot if offline."""
+    """Writes demo/data/bus_patterns.json from ETS GTFS, or uses the committed snapshot offline."""
     DEMO_DATA_DIR.mkdir(parents=True, exist_ok=True)
     work_cache = cache_dir or Path("/tmp/arc_demo_gtfs_cache")
 
@@ -128,7 +131,18 @@ def _make_tap_row(
     d_str, t_str = _fmt_arc_dt(ts)
     return (
         ts,
-        [d_str, t_str, action, description, location, agency, service_type, product, amount, balance],
+        [
+            d_str,
+            t_str,
+            action,
+            description,
+            location,
+            agency,
+            service_type,
+            product,
+            amount,
+            balance,
+        ],
     )
 
 
@@ -136,15 +150,15 @@ def generate_synthetic_sample_csv() -> str:
     """Generates a 100% synthetic 2-month Arc CSV modelled on public Edmonton transit corridors.
 
     Design guarantees:
-    - Deterministic output from fixed PRNG seed (no personal taps, no personal dates, no residential stops).
+    - Deterministic output from fixed PRNG seed (no personal taps, dates, or residential stops).
     - Exclusively uses public Edmonton Transit Centres, LRT Stations, and commercial avenues.
     - Spans two full months (Oct & Nov 2025) so month navigation, route color assignment, and +40%
       return-direction shading are immediately visible.
     - Includes four deliberate edge cases in November 2025 so the 'Needs Your Answer' review queue
       is demoable in one click:
-        1. Overlapping LRT corridor (Corona Station -> University Station: Capital Line vs Metro Line)
-        2. Overlapping bus corridor (University Transit Centre -> 107 St & 82 Ave: Route 4 vs Route 8)
-        3. Missing tap-off at University Transit Centre Bay B (with 1-click HistoricalAnalyzer suggestion)
+        1. Overlapping LRT corridor (Corona -> University Station: Capital Line vs Metro Line)
+        2. Overlapping bus corridor (University TC -> 107 St & 82 Ave: Route 4 vs Route 8)
+        3. Missing tap-off at University TC Bay B (with 1-click HistoricalAnalyzer suggestion)
         4. Broken reader GPS ('RSFS Default Location') flagged as suspicious_stop
     """
     rng = random.Random(SEED)
@@ -196,7 +210,12 @@ def generate_synthetic_sample_csv() -> str:
         wd = cur.weekday()  # Mon=0 .. Sun=6
 
         # Skip special manual demo dates in late November so their exact timestamps never collide
-        if cur in {dt.date(2025, 11, 25), dt.date(2025, 11, 26), dt.date(2025, 11, 27), dt.date(2025, 11, 28)}:
+        if cur in {
+            dt.date(2025, 11, 25),
+            dt.date(2025, 11, 26),
+            dt.date(2025, 11, 27),
+            dt.date(2025, 11, 28),
+        }:
             cur += dt.timedelta(days=1)
             continue
 
@@ -209,7 +228,7 @@ def generate_synthetic_sample_csv() -> str:
                 pm_min = rng.randint(6, 34)
 
                 if wd in {0, 2, 4}:
-                    # Mon/Wed/Fri: Route 4 between Capilano Transit Centre and University Transit Centre
+                    # Mon/Wed/Fri: Route 4 between Capilano TC and University TC
                     push_ride(
                         dt.datetime(cur.year, cur.month, cur.day, am_hour, am_min),
                         rng.randint(22, 27),
@@ -225,7 +244,7 @@ def generate_synthetic_sample_csv() -> str:
                         is_lrt=False,
                     )
                 else:
-                    # Tue/Thu: Multi-leg Valley Line LRT + Capital Line LRT via Churchill/Downtown & Southgate
+                    # Tue/Thu: Multi-leg Valley + Capital LRT via Churchill/Downtown & Southgate
                     t1 = dt.datetime(cur.year, cur.month, cur.day, am_hour - 1, rng.randint(44, 56))
                     d1 = rng.randint(13, 16)
                     push_ride(t1, d1, "Bonnie Doon Stop", "Churchill Station", is_lrt=True)
@@ -283,9 +302,11 @@ def generate_synthetic_sample_csv() -> str:
                             is_lrt=True,
                         )
         else:
-            # Weekend trips (~55% of weekend days): Route 55 to West Edmonton Mall or Valley Line downtown
+            # Weekend trips (~55% of weekend days): Route 55 to WEM or Valley Line downtown
             if rng.random() < 0.55:
-                wk_t = dt.datetime(cur.year, cur.month, cur.day, rng.randint(10, 12), rng.randint(5, 45))
+                wk_t = dt.datetime(
+                    cur.year, cur.month, cur.day, rng.randint(10, 12), rng.randint(5, 45)
+                )
                 if wd == 5:
                     push_ride(
                         wk_t,
@@ -321,7 +342,7 @@ def generate_synthetic_sample_csv() -> str:
 
     # --- Deliberate November 2025 Demo & Edge-Case Days ---
 
-    # Tue Nov 25, 2025: Normal morning commute + Case 1 (overlapping LRT: Corona -> University matches Capital & Metro)
+    # Tue Nov 25, 2025: Morning commute + Case 1 (overlapping LRT: Corona -> University)
     push_ride(
         dt.datetime(2025, 11, 25, 8, 12),
         24,
@@ -344,7 +365,7 @@ def generate_synthetic_sample_csv() -> str:
         is_lrt=False,
     )
 
-    # Wed Nov 26, 2025: Morning commute + Case 2 (overlapping Whyte Ave bus corridor: Route 4 vs Route 8)
+    # Wed Nov 26, 2025: Morning commute + Case 2 (overlapping Whyte Ave bus: Route 4 vs 8)
     push_ride(
         dt.datetime(2025, 11, 26, 8, 9),
         25,
@@ -383,7 +404,7 @@ def generate_synthetic_sample_csv() -> str:
         is_lrt=False,
     )
 
-    # Fri Nov 28, 2025: Morning commute + Case 3 (forgot to tap off leaving University Transit Centre Bay B at 5:16 PM)
+    # Fri Nov 28, 2025: Morning commute + Case 3 (forgot to tap off leaving University TC Bay B)
     push_ride(
         dt.datetime(2025, 11, 28, 8, 11),
         24,
@@ -424,7 +445,7 @@ def generate_synthetic_sample_csv() -> str:
 
 
 def verify_sample_dataset(csv_text: str, patterns: list[RoutePattern]) -> None:
-    """Asserts that the generated synthetic CSV exercises confirmed routes and all 4 correction types."""
+    """Asserts that the synthetic CSV exercises confirmed routes and all 4 correction types."""
     from app.analyzer import HistoricalAnalyzer
     from app.arc_client import parse_arc_csv_bytes
     from app.sync_service import classify_paired_tap, pair_taps
@@ -443,16 +464,20 @@ def verify_sample_dataset(csv_text: str, patterns: list[RoutePattern]) -> None:
     assert len(review) == 1, f"Expected 1 suspicious-stop review ride, got {len(review)}"
     assert review[0]["review_reason"] == "suspicious_stop"
 
-    # Verify HistoricalAnalyzer produces exit suggestion and ranked disambiguation from confirmed rides
+    # Verify HistoricalAnalyzer produces exit suggestion and ranked disambiguation.
     analyzer = HistoricalAnalyzer(rides)
     sugg = analyzer.suggest_exit(
         incomplete[0]["entry_stop"],
         dt.datetime.fromisoformat(incomplete[0]["start_time"]),
     )
-    assert sugg is not None and sugg["route"] == "4", f"Expected Route 4 exit suggestion, got {sugg}"
+    assert sugg is not None and sugg["route"] == "4", (
+        f"Expected Route 4 exit suggestion, got {sugg}"
+    )
 
     bus_ambig = next(r for r in disambig if r["service_type"] == "ETS Local")
-    cands = find_matching_routes(bus_ambig["entry_stop"], bus_ambig["exit_stop"], patterns, is_lrt=False)
+    cands = find_matching_routes(
+        bus_ambig["entry_stop"], bus_ambig["exit_stop"], patterns, is_lrt=False
+    )
     ranked = analyzer.rank_candidates(
         bus_ambig["entry_stop"],
         bus_ambig["exit_stop"],
@@ -470,8 +495,14 @@ def verify_sample_dataset(csv_text: str, patterns: list[RoutePattern]) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Build GTFS patterns and synthetic sample CSV for demo/")
-    parser.add_argument("--offline", action="store_true", help="Use committed bus_patterns.json without network fetch")
+    parser = argparse.ArgumentParser(
+        description="Build GTFS patterns and synthetic sample CSV for demo/"
+    )
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="Use committed bus_patterns.json without network fetch",
+    )
     args = parser.parse_args()
 
     bundle_data = ensure_demo_patterns(offline=args.offline)
@@ -483,7 +514,9 @@ def main() -> int:
     )
     csv_text = generate_synthetic_sample_csv()
     SAMPLE_CSV_OUT.write_text(csv_text, encoding="utf-8")
-    print(f"Wrote {SAMPLE_CSV_OUT.relative_to(REPO_ROOT)} ({SAMPLE_CSV_OUT.stat().st_size:,} bytes)")
+    print(
+        f"Wrote {SAMPLE_CSV_OUT.relative_to(REPO_ROOT)} ({SAMPLE_CSV_OUT.stat().st_size:,} bytes)"
+    )
     verify_sample_dataset(csv_text, sample_fixture_patterns())
     return 0
 

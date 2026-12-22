@@ -55,9 +55,13 @@ def test_safe_public_config_loads(env):
     assert env(BASE_URL=PUBLIC, APP_SECRET_KEY=GOOD_SECRET).app_secret_key == GOOD_SECRET
 
 
-@pytest.mark.parametrize("base_url", ["http://127.0.0.1:8080", "http://localhost:8080", "http://[::1]:8080"])
+@pytest.mark.parametrize(
+    "base_url", ["http://127.0.0.1:8080", "http://localhost:8080", "http://[::1]:8080"]
+)
 def test_local_run_needs_no_setup_and_never_uses_the_published_secret(env, base_url: str):
-    settings = env(BASE_URL=base_url, APP_SECRET_KEY=PUBLISHED_PLACEHOLDER_SECRET, ALLOW_DEV_AUTH="true")
+    settings = env(
+        BASE_URL=base_url, APP_SECRET_KEY=PUBLISHED_PLACEHOLDER_SECRET, ALLOW_DEV_AUTH="true"
+    )
     assert settings.allow_dev_auth is True
     assert settings.app_secret_key != PUBLISHED_PLACEHOLDER_SECRET
     assert len(settings.app_secret_key) >= 32

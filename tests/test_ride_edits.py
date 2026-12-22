@@ -12,7 +12,8 @@ from app.db import Database
 from tests.helpers import OWNER, STOP_A, STOP_B, signed_in_client, tap, upload
 
 CORRECTIONS_HEADER = (
-    "match_entry_stop,match_start_time,route,direction,entry_stop,exit_stop,start_time,end_time,note\n"
+    "match_entry_stop,match_start_time,route,direction,"
+    "entry_stop,exit_stop,start_time,end_time,note\n"
 )
 
 
@@ -110,6 +111,8 @@ def test_a_correction_that_cannot_be_used_is_reported_and_the_rest_applied(clien
         f"{STOP_A},2030-01-15 08:45,X9,Downtown,,,,2030-01-15 09:10,",
     )
     assert result["stats"]["corrections_applied"] == 1
-    assert "Skipped: Line 2: The end time is before the start time." in result["run"]["summary_text"]
+    assert (
+        "Skipped: Line 2: The end time is before the start time." in result["run"]["summary_text"]
+    )
     ride = _only_ride(client)
     assert (ride["route"], ride["end_time"]) == ("X9", "2030-01-15T09:10:00")

@@ -81,9 +81,7 @@ def build_widget_payload(
         direction = (r.get("direction") or "Unknown Dir").strip()
         month_pairs.setdefault(key, []).append((route, direction))
 
-    month_color_maps = {
-        key: get_route_color_map(pairs) for key, pairs in month_pairs.items()
-    }
+    month_color_maps = {key: get_route_color_map(pairs) for key, pairs in month_pairs.items()}
 
     def ride_color(sdt: dt.datetime, r: dict[str, Any]) -> str:
         route = (r.get("route") or "Unknown Route").strip()
@@ -124,7 +122,7 @@ def build_widget_payload(
 
     max_week_count = max(week_counts) if week_counts else 0
     week_bars: list[dict[str, Any]] = []
-    for d, count in zip(week_dates, week_counts):
+    for d, count in zip(week_dates, week_counts, strict=True):
         height_pct = int(round((count / max_week_count) * 100)) if max_week_count > 0 else 0
         week_bars.append(
             {
@@ -143,9 +141,7 @@ def build_widget_payload(
     )
 
     # Calendar strip days (ending on today)
-    strip_dates = [
-        today - dt.timedelta(days=offset) for offset in range(clamped_days - 1, -1, -1)
-    ]
+    strip_dates = [today - dt.timedelta(days=offset) for offset in range(clamped_days - 1, -1, -1)]
     calendar_days: list[dict[str, Any]] = []
     for d in strip_dates:
         items = by_date.get(d, [])
@@ -200,7 +196,9 @@ def build_widget_payload(
                 "exit_stop": r.get("exit_stop"),
                 "start_time": r.get("start_time"),
                 "end_time": r.get("end_time"),
-                "date_label": sdt.strftime("%b %-d") if _supports_dash_format() else sdt.strftime("%b %d").replace(" 0", " "),
+                "date_label": sdt.strftime("%b %-d")
+                if _supports_dash_format()
+                else sdt.strftime("%b %d").replace(" 0", " "),
                 "time_label": sdt.strftime("%H:%M"),
                 "duration_seconds": dur_int,
                 "duration_label": _format_duration_label(dur_int) if dur_int else "—",
@@ -215,7 +213,9 @@ def build_widget_payload(
         "days": clamped_days,
         "summary": {
             "today": today.isoformat(),
-            "date_label": today.strftime("%a, %b %-d") if _supports_dash_format() else today.strftime("%a, %b %d").replace(" 0", " "),
+            "date_label": today.strftime("%a, %b %-d")
+            if _supports_dash_format()
+            else today.strftime("%a, %b %d").replace(" 0", " "),
             "month_name": f"{calendar.month_name[today.month]} {today.year}",
             "today_rides": today_rides_count,
             "today_duration_seconds": today_duration_seconds,
@@ -224,7 +224,7 @@ def build_widget_payload(
             "week_duration_seconds": week_duration_seconds,
             "week_duration_label": _format_duration_label(week_duration_seconds),
             "month_rides": month_rides_count,
-            "updated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "updated_at": dt.datetime.now(dt.UTC).isoformat(),
         },
         "week_bars": week_bars,
         "calendar_days": calendar_days,

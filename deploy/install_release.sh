@@ -89,6 +89,11 @@ echo "==> Staging new release at ${RELEASE_DIR}..."
 mkdir -p "${RELEASE_DIR}"
 cp -r "${STAGE_DIR}/app" "${RELEASE_DIR}/app"
 cp "${STAGE_DIR}/requirements.txt" "${RELEASE_DIR}/requirements.txt"
+REQ_INSTALL="${RELEASE_DIR}/requirements.txt"
+if [ -f "${STAGE_DIR}/requirements.lock" ]; then
+  cp "${STAGE_DIR}/requirements.lock" "${RELEASE_DIR}/requirements.lock"
+  REQ_INSTALL="${RELEASE_DIR}/requirements.lock"
+fi
 cp -r "${STAGE_DIR}/deploy" "${RELEASE_DIR}/deploy"
 
 if [ -n "${VENV_SOURCE}" ]; then
@@ -96,7 +101,7 @@ if [ -n "${VENV_SOURCE}" ]; then
 else
   echo "==> Building isolated virtualenv for ${RELEASE_ID}..."
   "${PYTHON_BIN}" -m venv "${RELEASE_DIR}/.venv"
-  "${RELEASE_DIR}/.venv/bin/pip" install -q -r "${RELEASE_DIR}/requirements.txt"
+  "${RELEASE_DIR}/.venv/bin/pip" install -q -r "${REQ_INSTALL}"
 fi
 
 CANDIDATE_ENV="${ENV_FILE}"

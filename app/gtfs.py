@@ -17,10 +17,10 @@ import os
 import time
 import zipfile
 from collections import Counter, defaultdict
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator
 
 import requests
 
@@ -201,16 +201,14 @@ def build_patterns_data(zip_path: Path) -> dict:
             norm = tuple(normalize_stop_name(x) for x in named)
             norm_to_named.setdefault(norm, named)
         for norm in _drop_contained(list(norm_to_named)):
-            trips_out.append(
-                {"route": route, "dir": direction, "stops": list(norm_to_named[norm])}
-            )
+            trips_out.append({"route": route, "dir": direction, "stops": list(norm_to_named[norm])})
 
     info = read_feed_info(zip_path)
     return {
         "feed_version": info.get("feed_version", ""),
         "feed_start_date": info.get("feed_start_date", ""),
         "feed_end_date": info.get("feed_end_date", ""),
-        "built_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "built_at": dt.datetime.now(dt.UTC).isoformat(),
         "trips": trips_out,
     }
 
@@ -241,7 +239,9 @@ def _archive_snapshot(cache_dir: Path, data: dict) -> None:
     end = str(data.get("feed_end_date") or "").strip()
     if not (version or (start and end)):
         return
-    safe_ver = "".join(ch if ch.isalnum() or ch in {"-", "_", "."} else "_" for ch in version) or "unknown"
+    safe_ver = (
+        "".join(ch if ch.isalnum() or ch in {"-", "_", "."} else "_" for ch in version) or "unknown"
+    )
     history_dir = cache_dir / "history"
     history_dir.mkdir(parents=True, exist_ok=True)
     snap_path = history_dir / f"{start or '00000000'}_{end or '99999999'}_{safe_ver}.json"
@@ -301,7 +301,7 @@ class TimetableArchive:
 
 @contextmanager
 def _cache_lock(cache_dir: Path) -> Iterator[None]:
-    """Lets one sync at a time, in any process, download or rebuild the cache. Others then use it."""
+    """Lets one sync at a time download or rebuild the cache; others wait and reuse it."""
     cache_dir.mkdir(parents=True, exist_ok=True)
     with open(cache_dir / ".lock", "w") as lock_file:
         fcntl.flock(lock_file, fcntl.LOCK_EX)
@@ -330,7 +330,9 @@ def load_timetable_archive(
 ) -> TimetableArchive:
     """Loads the current timetable plus all archived past snapshots from cache_dir/history/."""
     with _cache_lock(cache_dir):
-        current_data = _load_pattern_data(cache_dir, refresh=refresh, today=today, feed_url=feed_url)
+        current_data = _load_pattern_data(
+            cache_dir, refresh=refresh, today=today, feed_url=feed_url
+        )
         raw_snapshots: list[dict] = [current_data]
         seen_keys = {
             (
@@ -406,9 +408,7 @@ def get_cache_status(cache_dir: Path, today: dt.date | None = None) -> GTFSCache
     has_zip = zip_path.exists()
     has_patterns = patterns_path.exists()
     info = read_feed_info(zip_path) if has_zip else {}
-    age_days = (
-        round((time.time() - zip_path.stat().st_mtime) / 86400.0, 2) if has_zip else None
-    )
+    age_days = round((time.time() - zip_path.stat().st_mtime) / 86400.0, 2) if has_zip else None
 
     pattern_count = 0
     feed_version = info.get("feed_version") or None

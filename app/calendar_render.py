@@ -21,8 +21,8 @@ from app.db import Database
 # Fixed official Edmonton LRT colors (exact match to visualize_calendar.py)
 LRT_COLORS: dict[str, str] = {
     "Capital Line": "#003DA5",  # Deep Blue
-    "Metro Line": "#C60C30",    # Deep Red
-    "Valley Line": "#007A33",   # Deep Green
+    "Metro Line": "#C60C30",  # Deep Red
+    "Valley Line": "#007A33",  # Deep Green
 }
 
 # Distinguishable high-contrast palette (20 colors), exact match to visualize_calendar.py
@@ -58,11 +58,8 @@ def hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
 
 
 def rgb_to_hex(rgb: tuple[int, int, int]) -> str:
-    return "#{:02X}{:02X}{:02X}".format(
-        max(0, min(255, rgb[0])),
-        max(0, min(255, rgb[1])),
-        max(0, min(255, rgb[2])),
-    )
+    r, g, b = (max(0, min(255, c)) for c in rgb)
+    return f"#{r:02X}{g:02X}{b:02X}"
 
 
 def adjust_color(base_color: str, factor: float = 0.0) -> str:
@@ -308,9 +305,7 @@ def render_calendar_png(payload: dict[str, Any]) -> bytes:
 
             trips = days_data.get(str(day), [])
             if not trips:
-                draw.rectangle(
-                    [x0, y0, x1, y1], fill="#D3D3D3", outline="#FFFFFF", width=border_w
-                )
+                draw.rectangle([x0, y0, x1, y1], fill="#D3D3D3", outline="#FFFFFF", width=border_w)
                 draw.text((x0 + 8, y0 + 7), str(day), fill="#000000", font=day_font)
             else:
                 n = len(trips)

@@ -86,4 +86,3 @@ def test_stop_names(name: str, normalized: str, bay: str):
 def test_calendar_case(case: dict[str, Any]):
     payload = build_month_calendar_payload_from_rides(case["rides"], case["year"], case["month"])
     assert payload == case["expected"]
-

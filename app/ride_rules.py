@@ -55,7 +55,7 @@ def edited(ride: Ride, changes: dict[str, Any]) -> Ride:
     Giving a route confirms the ride unless another status is asked for. Without a route it cannot
     be confirmed: it stays in the review queue. Raises InvalidEdit.
     """
-    result = ride | {"is_manually_edited": True}
+    result: Ride = ride | {"is_manually_edited": True}
     if changes.get("route"):
         result["status"] = "confirmed"
     for field, value in changes.items():
@@ -105,7 +105,7 @@ def with_exit_tap(stored: Ride, new: Ride) -> Ride:
 
     The tap fills blanks and replaces guesses. What a person entered stays, and so does a deletion.
     """
-    ride = stored | {
+    ride: Ride = stored | {
         "raw_exit_stop": new["raw_exit_stop"],
         "raw_exit_time": new["raw_exit_time"],
         "is_guessed": False,
