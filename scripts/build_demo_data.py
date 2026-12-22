@@ -27,6 +27,7 @@ from app.transit import RoutePattern, build_lrt_patterns, find_matching_routes
 DEMO_DATA_DIR = REPO_ROOT / "demo" / "data"
 PATTERNS_OUT = DEMO_DATA_DIR / "bus_patterns.json"
 SAMPLE_CSV_OUT = DEMO_DATA_DIR / "sample_arc_export.csv"
+SAMPLE_FIXTURE_PATH = REPO_ROOT / "conformance" / "sample_fixture_patterns.json"
 
 SEED = 20260115
 
@@ -44,7 +45,34 @@ CSV_HEADER = [
 ]
 
 
-def ensure_demo_patterns(*, offline: bool = False, cache_dir: Path | None = None) -> list[RoutePattern]:
+def sample_fixture_patterns() -> list[RoutePattern]:
+    """Loads the small fixed timetable used to verify the Oct-Nov 2025 synthetic sample CSV."""
+    data = json.loads(SAMPLE_FIXTURE_PATH.read_text(encoding="utf-8"))
+    patterns = [
+        RoutePattern.create(t["route"], t["dir"], t["stops"], is_lrt=False)
+        for t in data.get("trips", [])
+    ]
+    patterns.extend(build_lrt_patterns())
+    return patterns
+
+
+def verify_patterns_bundle(data: dict) -> None:
+    """Checks that bus_patterns.json is structurally valid without depending on specific ETS routes."""
+    trips = data.get("trips")
+    if not isinstance(trips, list) or len(trips) < 100:
+        raise ValueError(
+            f"Expected at least 100 ETS bus patterns in bus_patterns.json, got {len(trips) if isinstance(trips, list) else type(trips).__name__}"
+        )
+    for field in ("feed_start_date", "feed_end_date"):
+        raw = str(data.get(field) or "")
+        if raw:
+            dt.datetime.strptime(raw, "%Y%m%d")
+    for idx, trip in enumerate(trips):
+        if not trip.get("route") or not isinstance(trip.get("stops"), list) or len(trip["stops"]) < 2:
+            raise ValueError(f"Invalid bus pattern entry at index {idx}")
+
+
+def ensure_demo_patterns(*, offline: bool = False, cache_dir: Path | None = None) -> dict:
     """Writes demo/data/bus_patterns.json from ETS GTFS, falling back to existing snapshot if offline."""
     DEMO_DATA_DIR.mkdir(parents=True, exist_ok=True)
     work_cache = cache_dir or Path("/tmp/arc_demo_gtfs_cache")
@@ -52,7 +80,8 @@ def ensure_demo_patterns(*, offline: bool = False, cache_dir: Path | None = None
     data: dict | None = None
     if not offline:
         try:
-            _, data = load_all_patterns(work_cache, refresh=False)
+            _, data = load_all_patterns(work_cache, refresh=True)
+            verify_patterns_bundle(data)
             PATTERNS_OUT.write_text(
                 json.dumps(data, separators=(",", ":")),
                 encoding="utf-8",
@@ -63,24 +92,21 @@ def ensure_demo_patterns(*, offline: bool = False, cache_dir: Path | None = None
                 f"trips={len(data.get('trips', []))}, "
                 f"bytes={PATTERNS_OUT.stat().st_size:,})"
             )
-        except (GTFSError, OSError) as exc:
+        except (GTFSError, OSError, ValueError) as exc:
             if not PATTERNS_OUT.exists():
                 raise RuntimeError(
                     f"Failed to download ETS GTFS and no fallback {PATTERNS_OUT} exists: {exc}"
                 ) from exc
             print(f"Warning: GTFS refresh skipped ({exc}); using committed {PATTERNS_OUT.name}.")
+            data = None
 
     if data is None:
         if not PATTERNS_OUT.exists():
             raise RuntimeError(f"Missing {PATTERNS_OUT}; run without --offline once to populate.")
         data = json.loads(PATTERNS_OUT.read_text(encoding="utf-8"))
+        verify_patterns_bundle(data)
 
-    patterns = [
-        RoutePattern.create(t["route"], t["dir"], t["stops"], is_lrt=False)
-        for t in data.get("trips", [])
-    ]
-    patterns.extend(build_lrt_patterns())
-    return patterns
+    return data
 
 
 def _fmt_arc_dt(ts: dt.datetime) -> tuple[str, str]:
@@ -448,11 +474,17 @@ def main() -> int:
     parser.add_argument("--offline", action="store_true", help="Use committed bus_patterns.json without network fetch")
     args = parser.parse_args()
 
-    patterns = ensure_demo_patterns(offline=args.offline)
+    bundle_data = ensure_demo_patterns(offline=args.offline)
+    print(
+        f"Verified {PATTERNS_OUT.relative_to(REPO_ROOT)} "
+        f"(feed_version={bundle_data.get('feed_version')}, "
+        f"valid {bundle_data.get('feed_start_date')}..{bundle_data.get('feed_end_date')}, "
+        f"{len(bundle_data.get('trips', []))} bus patterns)"
+    )
     csv_text = generate_synthetic_sample_csv()
     SAMPLE_CSV_OUT.write_text(csv_text, encoding="utf-8")
     print(f"Wrote {SAMPLE_CSV_OUT.relative_to(REPO_ROOT)} ({SAMPLE_CSV_OUT.stat().st_size:,} bytes)")
-    verify_sample_dataset(csv_text, patterns)
+    verify_sample_dataset(csv_text, sample_fixture_patterns())
     return 0
 
 

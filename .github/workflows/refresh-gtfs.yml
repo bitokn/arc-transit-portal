@@ -1,0 +1,80 @@
+name: Refresh ETS GTFS Timetable
+
+# Note: GitHub disables scheduled workflows in public repositories after 60 days
+# without repository activity. Re-enable in the Actions tab or trigger manually
+# via workflow_dispatch if the timetable stops updating.
+on:
+  schedule:
+    - cron: "0 14 * * 1" # Mondays at 14:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  refresh-gtfs:
+    name: Refresh demo/data/bus_patterns.json and open PR
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: pip install -r requirements-dev.txt
+      - name: Download latest ETS GTFS and rebuild demo/data/bus_patterns.json
+        run: python3 scripts/build_demo_data.py
+      - name: Check for timetable changes
+        id: diff
+        run: |
+          if git diff --quiet demo/data/bus_patterns.json; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            python3 -c '
+          import json
+          d = json.load(open("demo/data/bus_patterns.json"))
+          print("feed_version=" + str(d.get("feed_version", "")))
+          print("feed_start=" + str(d.get("feed_start_date", "")))
+          print("feed_end=" + str(d.get("feed_end_date", "")))
+          print("pattern_count=" + str(len(d.get("trips", []))))
+          ' >> "$GITHUB_OUTPUT"
+          fi
+      # GitHub does not trigger other workflows on PRs created with GITHUB_TOKEN,
+      # so run both full test suites right here before opening/updating the PR.
+      - name: Run full test suites against refreshed timetable
+        if: steps.diff.outputs.changed == 'true'
+        run: |
+          pytest -v
+          node --test demo/tests/*.test.mjs
+      - name: Open or update refresh pull request
+        if: steps.diff.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          BRANCH="chore/refresh-gtfs"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH"
+          git add demo/data/bus_patterns.json
+          git commit -m "Refresh ETS GTFS timetable (${{ steps.diff.outputs.feed_version }})"
+          git push --force-with-lease origin "$BRANCH"
+
+          TITLE="Refresh ETS GTFS timetable (${{ steps.diff.outputs.feed_version }})"
+          BODY="Updates \`demo/data/bus_patterns.json\` from the live City of Edmonton GTFS feed.
+
+          - **Feed version:** \`${{ steps.diff.outputs.feed_version }}\`
+          - **Valid dates:** \`${{ steps.diff.outputs.feed_start }}\` to \`${{ steps.diff.outputs.feed_end }}\`
+          - **Bus patterns:** ${{ steps.diff.outputs.pattern_count }}
+
+          Both \`pytest -v\` and \`node --test demo/tests/*.test.mjs\` passed in this workflow."
+
+          EXISTING="$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')"
+          if [ -n "$EXISTING" ]; then
+            gh pr edit "$EXISTING" --title "$TITLE" --body "$BODY"
+          else
+            gh pr create --base main --head "$BRANCH" --title "$TITLE" --body "$BODY"
+          fi

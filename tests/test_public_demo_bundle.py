@@ -6,8 +6,12 @@ import json
 import re
 from pathlib import Path
 
-from scripts.build_demo_data import generate_synthetic_sample_csv, verify_sample_dataset
-from app.transit import RoutePattern, build_lrt_patterns
+from scripts.build_demo_data import (
+    generate_synthetic_sample_csv,
+    sample_fixture_patterns,
+    verify_patterns_bundle,
+    verify_sample_dataset,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEMO_DIR = REPO_ROOT / "demo"
@@ -34,17 +38,36 @@ def test_public_demo_static_assets_and_relative_paths():
         assert target.exists(), f"Broken relative asset in demo/index.html: {rel}"
 
 
-def test_synthetic_sample_csv_is_deterministic_and_verified():
+def test_synthetic_sample_csv_is_deterministic_and_verified_against_fixed_fixture():
     committed_csv = (DEMO_DIR / "data" / "sample_arc_export.csv").read_text(encoding="utf-8")
     regenerated_csv = generate_synthetic_sample_csv()
     assert committed_csv == regenerated_csv
 
+    verify_sample_dataset(committed_csv, sample_fixture_patterns())
+
+
+def test_committed_patterns_bundle_validates_even_if_ets_drops_route_4():
     pdata = json.loads((DEMO_DIR / "data" / "bus_patterns.json").read_text(encoding="utf-8"))
-    patterns = [
-        RoutePattern.create(t["route"], t["dir"], t["stops"], is_lrt=False)
-        for t in pdata["trips"]
-    ] + build_lrt_patterns()
-    verify_sample_dataset(committed_csv, patterns)
+    verify_patterns_bundle(pdata)
+
+    without_route_4 = {
+        **pdata,
+        "trips": [t for t in pdata["trips"] if t["route"] != "4"],
+    }
+    verify_patterns_bundle(without_route_4)
+
+
+def test_github_pages_deploy_uses_offline_timetable_and_weekly_refresh_runs_tests():
+    tests_yml = (REPO_ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
+    assert "build_demo_data.py --offline" in tests_yml
+
+    refresh_yml = (REPO_ROOT / ".github" / "workflows" / "refresh-gtfs.yml").read_text(
+        encoding="utf-8"
+    )
+    assert "schedule:" in refresh_yml
+    assert "pytest" in refresh_yml
+    assert "node --test demo/tests/*.test.mjs" in refresh_yml
+    assert "gh pr create" in refresh_yml
 
 
 def test_no_personal_identifiers_or_secrets_in_public_demo_or_tracked_configs():

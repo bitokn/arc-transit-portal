@@ -28,11 +28,12 @@ import {
   softDeleteRide,
   updateRide,
 } from "./ledger.js";
-import { buildPatternsFromBundle } from "./transit.js";
+import { buildPatternsFromBundle, checkTimetableStatus } from "./transit.js";
 
 const uiState = {
   patterns: [],
   feedVersion: null,
+  timetableStatus: null,
   ledger: createLedger(),
   selectedMonth: null,
   activeView: "calendar",
@@ -125,6 +126,14 @@ function getImportOptions() {
   };
 }
 
+function renderTimetableWarning() {
+  const banner = $("timetable-warning-banner");
+  if (!banner) return;
+  const text = uiState.timetableStatus?.warningText || "";
+  banner.textContent = text;
+  banner.classList.toggle("hidden", !text);
+}
+
 async function ensurePatternsLoaded() {
   if (uiState.patterns.length > 0) return uiState.patterns;
   const resp = await fetch("./data/bus_patterns.json");
@@ -133,8 +142,14 @@ async function ensurePatternsLoaded() {
   }
   const bundle = await resp.json();
   uiState.patterns = buildPatternsFromBundle(bundle);
-  uiState.feedVersion = bundle.feed_version || "cached";
-  $("gtfs-badge").textContent = `ETS GTFS ${uiState.feedVersion} · ${uiState.patterns.length} patterns`;
+  uiState.timetableStatus = checkTimetableStatus(bundle);
+  uiState.feedVersion = uiState.timetableStatus.feedVersion;
+  const expiryLabel = uiState.timetableStatus.isExpired
+    ? ` · expired ${uiState.timetableStatus.endDate}`
+    : "";
+  $("gtfs-badge").textContent =
+    `ETS GTFS ${uiState.feedVersion} · ${uiState.patterns.length} patterns${expiryLabel}`;
+  renderTimetableWarning();
   return uiState.patterns;
 }
 

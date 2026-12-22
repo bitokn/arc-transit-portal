@@ -47,9 +47,9 @@ jobs:
         with:
           node-version: "22"
       - run: pip install -r requirements-dev.txt
-      - name: Refresh GTFS patterns (with offline fallback) & verify sample dataset
-        run: python3 scripts/build_demo_data.py
-      - name: Re-verify client-side & bundle tests after GTFS check
+      - name: Verify committed GTFS patterns & synthetic sample (--offline)
+        run: python3 scripts/build_demo_data.py --offline
+      - name: Re-verify client-side & bundle tests
         run: |
           node --test demo/tests/*.test.mjs
           pytest -v tests/test_public_demo_bundle.py

@@ -35,6 +35,7 @@ import {
   RoutePattern,
   buildLrtPatterns,
   buildPatternsFromBundle,
+  checkTimetableStatus,
   extractBay,
   findMatchingRoutes,
   isSuspiciousStop,
@@ -260,10 +261,15 @@ test("per-month route color assignment matches visualize_calendar.py palette and
 
 test("smoke test: synthetic sample dataset loads, reconstructs trips, resolves queue, and persists", () => {
   const bundleRaw = fs.readFileSync(path.join(DEMO_DIR, "data", "bus_patterns.json"), "utf8");
-  const sampleCsv = fs.readFileSync(path.join(DEMO_DIR, "data", "sample_arc_export.csv"), "utf8");
+  const committedPatterns = buildPatternsFromBundle(JSON.parse(bundleRaw));
+  assert.ok(committedPatterns.length > 100, "Expected committed ETS GTFS + LRT pattern bundle");
 
-  const patterns = buildPatternsFromBundle(JSON.parse(bundleRaw));
-  assert.ok(patterns.length > 500, "Expected full ETS GTFS + LRT pattern bundle");
+  const fixtureRaw = fs.readFileSync(
+    path.join(DEMO_DIR, "..", "conformance", "sample_fixture_patterns.json"),
+    "utf8"
+  );
+  const sampleCsv = fs.readFileSync(path.join(DEMO_DIR, "data", "sample_arc_export.csv"), "utf8");
+  const patterns = buildPatternsFromBundle(JSON.parse(fixtureRaw));
 
   const ledger = createLedger();
   const res = ingestCsvFiles(
@@ -356,3 +362,22 @@ test("smoke test: synthetic sample dataset loads, reconstructs trips, resolves q
   const csvOut = ridesToCsvString(reloaded.rides.slice(0, 5));
   assert.ok(csvOut.startsWith("Route,Direction,Entry Stop,Exit Stop,Start Time,End Time,Duration,Is Guessed,Status,Note\n"));
 });
+
+test("O1: checkTimetableStatus warns once the bundled timetable has ended", () => {
+  const bundle = {
+    feed_version: "261126_1307",
+    feed_start_date: "20261126",
+    feed_end_date: "20270206",
+  };
+  const valid = checkTimetableStatus(bundle, "2027-02-06");
+  assert.equal(valid.isExpired, false);
+  assert.equal(valid.warningText, "");
+  assert.equal(valid.startDate, "2026-11-26");
+  assert.equal(valid.endDate, "2027-02-06");
+
+  const expired = checkTimetableStatus(bundle, "2027-02-07");
+  assert.equal(expired.isExpired, true);
+  assert.match(expired.warningText, /2027-02-06/);
+  assert.match(expired.warningText, /has ended/i);
+});
+

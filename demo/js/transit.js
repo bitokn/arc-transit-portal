@@ -161,6 +161,36 @@ export function buildPatternsFromBundle(bundleData) {
   return patterns;
 }
 
+/** Converts GTFS YYYYMMDD date string to YYYY-MM-DD, or null if absent/invalid. */
+export function formatFeedDate(raw) {
+  const s = String(raw || "").trim();
+  if (!/^\d{8}$/.test(s)) return null;
+  return `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}`;
+}
+
+/**
+ * Checks whether the bundled ETS GTFS timetable has ended relative to todayIso (YYYY-MM-DD).
+ * Returns metadata plus a user-facing warning message when expired.
+ */
+export function checkTimetableStatus(bundleData, todayIso = null) {
+  const startDate = formatFeedDate(bundleData?.feed_start_date);
+  const endDate = formatFeedDate(bundleData?.feed_end_date);
+  const feedVersion = bundleData?.feed_version || "cached";
+  let today = todayIso;
+  if (!today) {
+    const now = new Date();
+    const y = now.getFullYear();
+    const m = String(now.getMonth() + 1).padStart(2, "0");
+    const d = String(now.getDate()).padStart(2, "0");
+    today = `${y}-${m}-${d}`;
+  }
+  const isExpired = Boolean(endDate && today > endDate);
+  const warningText = isExpired
+    ? `The bundled ETS timetable (valid through ${endDate}) has ended. Recent route changes may not match until the timetable is refreshed.`
+    : "";
+  return { feedVersion, startDate, endDate, isExpired, warningText };
+}
+
 /**
  * Returns deduplicated [route, direction] candidates matching entry -> exit.
  * When isLrt is known from Arc's Service Type (ETS LRT vs ETS Local), only that mode can match:
