@@ -115,11 +115,13 @@ if [ ! -f "${CANDIDATE_ENV}" ]; then
 fi
 
 echo "==> Validating server configuration against the new code..."
-env -i \
-  PATH="${PATH}" \
-  PYTHONPATH="${RELEASE_DIR}" \
-  CANDIDATE_ENV="${CANDIDATE_ENV}" \
-  "${RELEASE_DIR}/.venv/bin/python" -c '
+(
+  cd "${APP_DIR}"
+  env -i \
+    PATH="${PATH}" \
+    PYTHONPATH="${RELEASE_DIR}" \
+    CANDIDATE_ENV="${CANDIDATE_ENV}" \
+    "${RELEASE_DIR}/.venv/bin/python" -c '
 import os, sys
 from pathlib import Path
 from app.config import ConfigError, load_settings
@@ -129,6 +131,7 @@ except ConfigError as exc:
     print(f"Configuration check failed: {exc}", file=sys.stderr)
     sys.exit(2)
 '
+)
 
 own_path "${RELEASE_DIR}"
 

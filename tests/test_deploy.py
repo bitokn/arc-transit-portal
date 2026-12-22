@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import http.server
 import os
+import re
 import shutil
+import signal
+import socket
 import sqlite3
 import stat
 import subprocess
@@ -211,3 +214,165 @@ def test_update_script_never_copies_env_to_tmp():
     assert "scp" not in text
     assert "/tmp" not in text
     assert ".env.incoming" in text
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _make_real_systemctl(
+    tmp_path: Path,
+    app_dir: Path,
+    unit_dest: Path,
+    port: int,
+    pid_file: Path,
+    log_file: Path,
+    *,
+    readonly_release: bool = False,
+) -> Path:
+    """Fake systemctl that parses the installed systemd unit and launches the real uvicorn app."""
+    py = sys.executable
+    ro_flag = "1" if readonly_release else "0"
+    runner = tmp_path / "systemd_runner.py"
+    runner.write_text(
+        f"""
+import os, re, shlex, signal, subprocess, sys, time
+from pathlib import Path
+
+args = sys.argv[1:]
+if not args or args[0] == "daemon-reload":
+    sys.exit(0)
+if args[0] != "restart":
+    sys.exit(0)
+
+app_dir = Path({str(app_dir)!r})
+unit_path = Path({str(unit_dest)!r})
+pid_file = Path({str(pid_file)!r})
+log_file = Path({str(log_file)!r})
+port = {port!r}
+readonly_release = {ro_flag!r} == "1"
+
+if pid_file.exists():
+    try:
+        old_pid = int(pid_file.read_text().strip())
+        os.kill(old_pid, signal.SIGTERM)
+        for _ in range(40):
+            try:
+                os.kill(old_pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+    except Exception:
+        pass
+    pid_file.unlink(missing_ok=True)
+
+unit = unit_path.read_text(encoding="utf-8")
+unit_local = unit.replace("/opt/bus-tracker", str(app_dir)).replace(
+    "--port 8080", f"--port {{port}}"
+)
+
+def field(name: str) -> str:
+    m = re.search(rf"^{{name}}=(.+)$", unit_local, re.MULTILINE)
+    assert m, f"Missing {{name}} in unit"
+    return m.group(1).strip()
+
+work_dir = Path(field("WorkingDirectory"))
+env_file = Path(field("EnvironmentFile"))
+exec_start = field("ExecStart")
+
+if readonly_release:
+    current_target = (app_dir / "current").resolve()
+    current_target.chmod(0o555)
+
+env = {{"PATH": os.environ.get("PATH", ""), "TZ": "America/Edmonton"}}
+for line in env_file.read_text(encoding="utf-8").splitlines():
+    stripped = line.strip()
+    if stripped and not stripped.startswith("#") and "=" in stripped:
+        k, v = stripped.split("=", 1)
+        env[k.strip()] = v.strip()
+
+cmd = shlex.split(exec_start)
+cmd = [{py!r}, "-m", "uvicorn", *cmd[1:]]
+
+with log_file.open("ab") as log_out:
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(work_dir),
+        env=env,
+        stdout=log_out,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+pid_file.write_text(str(proc.pid), encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
+    return _make_fake_bin(tmp_path, "real-systemctl", f'exec "{py}" "{runner}" "$@"\n')
+
+
+def _stop_pid_file(pid_file: Path) -> None:
+    if not pid_file.exists():
+        return
+    try:
+        pid = int(pid_file.read_text(encoding="utf-8").strip())
+        os.kill(pid, signal.SIGTERM)
+    except Exception:
+        pass
+
+
+def test_install_release_starts_real_app_with_env_example_relative_paths(tmp_path: Path):
+    stage = _make_stage(tmp_path)
+    app_dir = tmp_path / "opt"
+    app_dir.mkdir(parents=True)
+    unit_dest = tmp_path / "bus-tracker.service"
+    pid_file = tmp_path / "app.pid"
+    log_file = tmp_path / "app.log"
+    port = _free_port()
+
+    # Use the exact relative paths shipped in .env.example (DATA_DIR=./data, DB_PATH=./data/...)
+    example = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
+    env_text = re.sub(r"^APP_SECRET_KEY=.*$", f"APP_SECRET_KEY={'x' * 48}", example, flags=re.M)
+    env_text = re.sub(
+        r"^BASE_URL=.*$", "BASE_URL=https://transit.example.com", env_text, flags=re.M
+    )
+    (app_dir / ".env").write_text(env_text, encoding="utf-8")
+
+    systemctl = _make_real_systemctl(
+        tmp_path, app_dir, unit_dest, port, pid_file, log_file, readonly_release=True
+    )
+    journalctl = _make_fake_bin(
+        tmp_path, "fake-journalctl", f'cat "{log_file}" 2>/dev/null || true\n'
+    )
+
+    env = os.environ | {
+        "APP_DIR": str(app_dir),
+        "UNIT_DEST": str(unit_dest),
+        "HEALTH_URL": f"http://127.0.0.1:{port}/health",
+        "HEALTH_TIMEOUT_SEC": "8",
+        "VENV_SOURCE": str(_venv_root()),
+        "SKIP_CHOWN": "1",
+        "SYSTEMCTL_CMD": str(systemctl),
+        "JOURNALCTL_CMD": str(journalctl),
+    }
+
+    try:
+        res = subprocess.run(
+            ["bash", str(INSTALL_SCRIPT), str(stage)],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+    finally:
+        _stop_pid_file(pid_file)
+        for p in (app_dir / "releases").glob("*"):
+            if p.is_dir():
+                p.chmod(0o755)
+
+    assert res.returncode == 0, f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+    assert (app_dir / "data" / "bus_tracker.db").exists()
+    assert not ((app_dir / "current").resolve() / "data").exists()
+
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    assert "cd /opt/bus-tracker &&" in readme
