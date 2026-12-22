@@ -7,8 +7,10 @@ import {
   STORAGE_KEY,
   clearLedgerStorage,
   createLedger,
+  exportBackup,
   ingestCsvFiles,
   loadLedgerFromStorage,
+  restoreBackup,
   saveLedgerToStorage,
   updateRide,
 } from "../js/ledger.js";
@@ -150,3 +152,27 @@ test("an import with one blocked file changes nothing", () => {
   );
   assert.deepEqual(ledger, before);
 });
+
+test("D11: a backup restores every ride exactly", () => {
+  const rides = [
+    { id: 1, raw_tap_key: "a|t1|b|t2", route: "5", note: 'edited, "by hand"', status: "confirmed" },
+    { id: 7, raw_tap_key: "a|t3||", route: null, note: "", status: "deleted" },
+  ];
+  const restored = restoreBackup(exportBackup(createLedger(structuredClone(rides))));
+  assert.deepEqual(restored.rides, rides);
+  assert.equal(restored.nextId, 8);
+});
+
+test("D11: a file that is not a backup is refused", () => {
+  assert.equal(typeof restoreBackup, "function");
+  for (const text of [
+    "",
+    "Route,Direction\n5,Coliseum\n",
+    '{"version":99,"rides":[]}',
+    '{"rides":[null]}',
+    '{"rides":[[]]}',
+  ]) {
+    assert.throws(() => restoreBackup(text), Error);
+  }
+});
+

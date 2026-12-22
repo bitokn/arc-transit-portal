@@ -59,6 +59,9 @@
               <button id="try-sample-btn" type="button" class="btn btn-primary btn-lg">
                 Try with Sample Data
               </button>
+              <button id="hero-restore-btn" type="button" class="btn btn-secondary btn-lg">
+                Restore Backup
+              </button>
               <span class="hero-helper-link">
                 Have an Arc Card? Export CSVs from <a href="https://www.myarc.ca/customer-login/" target="_blank" rel="noopener">myarc.ca</a>
               </span>
@@ -128,6 +131,12 @@
             <button id="toggle-import-opts-btn" type="button" class="btn btn-ghost btn-sm" aria-expanded="false">
               Import Options
             </button>
+            <button id="backup-btn" type="button" class="btn btn-secondary btn-sm">
+              Back up
+            </button>
+            <button id="restore-btn" type="button" class="btn btn-secondary btn-sm">
+              Restore
+            </button>
             <button id="reload-sample-btn" type="button" class="btn btn-secondary btn-sm">
               Load Sample Data
             </button>
@@ -156,6 +165,7 @@
         </div>
 
         <input id="file-input" type="file" accept=".csv,text/csv" multiple class="sr-only" />
+        <input id="restore-file-input" type="file" accept=".json,application/json" class="sr-only" />
 
         <div id="timetable-warning-banner" class="notice notice-warn hidden" role="status"></div>
         <div id="save-warning-banner" class="notice notice-warn hidden" role="alert"></div>

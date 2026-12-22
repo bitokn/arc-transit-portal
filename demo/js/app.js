@@ -14,6 +14,7 @@ import {
   clearLedgerStorage,
   createLedger,
   disambiguateRide,
+  exportBackup,
   formatDurationShort,
   formatRideLine,
   ingestCsvFiles,
@@ -22,6 +23,7 @@ import {
   listRidesForMonth,
   loadLedgerFromStorage,
   refreshQueueAnalysis,
+  restoreBackup,
   restoreRide,
   ridesToCsvString,
   saveLedgerToStorage,
@@ -82,7 +84,7 @@ function renderSaveWarning() {
   if (saveError === "storage") {
     text =
       "Your rides are not being saved: this browser is out of storage space or blocks it for this site. " +
-      "Export your rides to CSV before you close this page.";
+      'Click "Back up" to save a JSON copy before you close this page.';
   } else if (saveError === "unreadable") {
     text =
       "The rides saved in this browser could not be read. They were left untouched, so nothing new can be saved here.";
@@ -92,6 +94,17 @@ function renderSaveWarning() {
   }
   $("save-warning-banner").textContent = text;
   $("save-warning-banner").classList.toggle("hidden", !text);
+}
+
+let persistenceRequested = false;
+function requestPersistentStorage() {
+  if (persistenceRequested) return;
+  persistenceRequested = true;
+  try {
+    navigator.storage?.persist?.().catch?.(() => {});
+  } catch {
+    // Best-effort only; some browsers restrict or omit navigator.storage.
+  }
 }
 
 function escapeHtml(str) {
@@ -200,6 +213,8 @@ async function handleUploadedFiles(fileList) {
       uiState.selectedMonth = null;
       uiState.routeFilter = null;
     }
+
+    requestPersistentStorage();
 
     if (replacesSample) {
       commit(`Replaced sample data with ${plural(res.addedCount, "ride")} from your CSV.`);
@@ -596,8 +611,64 @@ for (const id of ["opt-infer-missing-compact", "opt-auto-pick-compact", "opt-all
   $(id).addEventListener("change", () => syncOptionCheckboxes("compact"));
 }
 
+function downloadBackup() {
+  const json = exportBackup(uiState.ledger);
+  const blob = new Blob([json], { type: "application/json;charset=utf-8" });
+  const a = document.createElement("a");
+  const today = new Date().toISOString().slice(0, 10);
+  a.href = URL.createObjectURL(blob);
+  a.download = `arc_transit_backup_${today}.json`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  showToast(`Downloaded backup (${plural(uiState.ledger.rides.length, "ride")}).`);
+}
+
+async function handleRestoreFile(file) {
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const restored = restoreBackup(text);
+    const own = ownRideCount();
+    if (
+      own > 0 &&
+      !window.confirm(
+        `Replace your ${plural(own, "saved ride")} with ${plural(restored.rides.length, "ride")} from this backup?`
+      )
+    ) {
+      return;
+    }
+    uiState.ledger = {
+      ...restored,
+      revision: uiState.ledger.revision,
+      saveError: uiState.ledger.saveError,
+    };
+    if (uiState.patterns.length > 0) {
+      refreshQueueAnalysis(uiState.ledger, uiState.patterns);
+    }
+    uiState.selectedMonth = null;
+    uiState.routeFilter = null;
+    $("shift-warning-banner").classList.add("hidden");
+    if (!uiState.ledger.isSampleDataset) {
+      requestPersistentStorage();
+    }
+    commit(`Restored ${plural(uiState.ledger.rides.length, "ride")} from backup.`);
+  } catch (err) {
+    showToast(err.message || "Could not restore backup file.");
+  } finally {
+    $("restore-file-input").value = "";
+  }
+}
+
 $("try-sample-btn").addEventListener("click", () => loadSampleDataset());
 $("reload-sample-btn").addEventListener("click", () => loadSampleDataset());
+$("backup-btn").addEventListener("click", () => downloadBackup());
+$("restore-btn").addEventListener("click", () => $("restore-file-input").click());
+$("hero-restore-btn").addEventListener("click", () => $("restore-file-input").click());
+$("restore-file-input").addEventListener("change", (e) => {
+  if (e.target.files?.[0]) {
+    handleRestoreFile(e.target.files[0]);
+  }
+});
 
 $("toggle-import-opts-btn").addEventListener("click", () => {
   const drawer = $("compact-options-drawer");

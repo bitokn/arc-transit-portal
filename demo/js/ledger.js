@@ -718,11 +718,34 @@ function parseSaved(raw) {
     const readable =
       (saved?.version ?? STORAGE_VERSION) === STORAGE_VERSION &&
       Array.isArray(saved?.rides) &&
-      saved.rides.every((ride) => ride !== null && typeof ride === "object");
+      saved.rides.every((ride) => ride !== null && typeof ride === "object" && !Array.isArray(ride));
     return readable ? { ...saved, revision: Number(saved.revision) || 0 } : null;
   } catch {
     return null;
   }
+}
+
+/** Serializes every ride (including edits and soft-deletes) as a JSON backup file. */
+export function exportBackup(ledger) {
+  return JSON.stringify(
+    {
+      version: STORAGE_VERSION,
+      exported_at: new Date().toISOString(),
+      isSampleDataset: Boolean(ledger.isSampleDataset),
+      rides: ledger.rides,
+    },
+    null,
+    2
+  );
+}
+
+/** Restores a ledger from a JSON backup string. Throws if the file is not a valid backup. */
+export function restoreBackup(raw) {
+  const saved = typeof raw === "string" ? parseSaved(raw) : null;
+  if (!saved) {
+    throw new Error("This file is not a valid Arc Transit Portal backup.");
+  }
+  return createLedger(structuredClone(saved.rides), Boolean(saved.isSampleDataset));
 }
 
 /**
