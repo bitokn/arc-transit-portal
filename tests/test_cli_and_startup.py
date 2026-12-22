@@ -1,7 +1,10 @@
-"""Tests for CLI email validation and startup recovery of interrupted runs (Q4)."""
+"""Tests for CLI email validation, startup recovery, and side-effect-free imports (Q4, Q5)."""
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -44,3 +47,13 @@ def test_Q4_a_run_that_died_is_not_shown_as_running_forever(tmp_path: Path):
     assert run["status"] == "error"
     assert run["finished_at"] is not None
     assert "restarted" in (run["error_message"] or "").lower()
+
+
+def test_Q5_importing_the_app_has_no_side_effects(tmp_path: Path):
+    """`app = create_app()` at import time creates a database in whatever folder this runs in."""
+    repo_root = Path(__file__).resolve().parent.parent
+    env = {**os.environ, "PYTHONPATH": str(repo_root), "PYTHONDONTWRITEBYTECODE": "1"}
+    env.pop("DATA_DIR", None)
+    subprocess.run([sys.executable, "-c", "import app.main"], cwd=tmp_path, env=env, check=True)
+    assert list(tmp_path.iterdir()) == []
+

@@ -42,7 +42,7 @@ BASE_URL=http://127.0.0.1:8080
 Run the server and tests:
 
 ```bash
-.venv/bin/uvicorn app.main:app --reload --port 8080
+.venv/bin/uvicorn --factory app.main:create_app --reload --port 8080
 .venv/bin/pytest
 ```
 
