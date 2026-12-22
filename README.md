@@ -100,9 +100,9 @@ Because Google OAuth2 requires an HTTPS hostname (bare IPs like `203.0.113.10` a
 From your workstation:
 
 ```bash
-chmod +x deploy/setup.sh deploy/update.sh
-VM_NAME=your-vm ./deploy/update.sh --env   # first deploy (runs setup.sh automatically)
-VM_NAME=your-vm ./deploy/update.sh         # subsequent code-only deploys (never overwrites .env or live .db)
+chmod +x deploy/setup.sh deploy/update.sh deploy/install_release.sh
+VM_NAME=your-vm ./deploy/update.sh --env   # first deploy or .env update (streamed via stdin, never /tmp)
+VM_NAME=your-vm ./deploy/update.sh         # code-only side-by-side deploy with pre-flight checks & rollback
 ```
 
 Useful VM commands:
@@ -111,9 +111,18 @@ Useful VM commands:
 gcloud compute ssh <your-vm> --zone=us-central1-a --command='sudo systemctl status bus-tracker --no-pager'
 gcloud compute ssh <your-vm> --zone=us-central1-a --command='sudo journalctl -u bus-tracker -n 50 --no-pager'
 
-# Pull a read-only backup of the live SQLite DB
-gcloud compute ssh <your-vm> --zone=us-central1-a --command='sudo cp /opt/bus-tracker/data/bus_tracker.db /tmp/bus_tracker.copy.db && sudo chmod 644 /tmp/bus_tracker.copy.db'
-gcloud compute scp --zone=us-central1-a <your-vm>:/tmp/bus_tracker.copy.db ./bus_tracker.backup.db
+# Take a consistent online backup with VACUUM INTO (safe with WAL mode, never touches /tmp)
+gcloud compute ssh <your-vm> --zone=us-central1-a --command='
+sudo chmod 700 /opt/bus-tracker/data
+sudo -u busbot /opt/bus-tracker/current/.venv/bin/python -c "
+import sqlite3
+live = sqlite3.connect(\"/opt/bus-tracker/data/bus_tracker.db\", timeout=30.0)
+live.execute(\"VACUUM INTO ?\", [\"/opt/bus-tracker/data/bus_tracker.backup.db\"])
+live.close()"
+sudo chmod 600 /opt/bus-tracker/data/bus_tracker.backup.db'
+gcloud compute ssh <your-vm> --zone=us-central1-a \
+  --command='sudo cat /opt/bus-tracker/data/bus_tracker.backup.db && sudo rm -f /opt/bus-tracker/data/bus_tracker.backup.db' \
+  > ./bus_tracker.backup.db
 ```
 
 ---
@@ -125,7 +134,7 @@ You can import `bus-tracking-legacy-month-data.json` (or individual `YYYY_MM*.cs
 1. **In the Web Portal:** click **Options & Import → Import Legacy Data** and upload `bus-tracking-legacy-month-data.json`.
 2. **Via CLI on the VM:**
    ```bash
-   sudo -u busbot /opt/bus-tracker/.venv/bin/python -m app.cli import-legacy \
+   sudo -u busbot PYTHONPATH=/opt/bus-tracker/current /opt/bus-tracker/current/.venv/bin/python -m app.cli import-legacy \
      /tmp/bus-tracking-legacy-month-data.json --email you@example.com
    ```
 

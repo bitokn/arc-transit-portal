@@ -1,0 +1,212 @@
+"""Tests for O4 safe side-by-side deployment, .env validation, VACUUM INTO backup, and rollback."""
+
+from __future__ import annotations
+
+import http.server
+import os
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+from app.db import Database
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+INSTALL_SCRIPT = REPO_ROOT / "deploy" / "install_release.sh"
+
+
+def _make_stage(tmp_path: Path) -> Path:
+    stage = tmp_path / "stage"
+    shutil.copytree(REPO_ROOT / "app", stage / "app")
+    shutil.copytree(REPO_ROOT / "deploy", stage / "deploy")
+    shutil.copy(REPO_ROOT / "requirements.txt", stage / "requirements.txt")
+    return stage
+
+
+def _make_fake_bin(tmp_path: Path, name: str, script: str) -> Path:
+    path = tmp_path / name
+    path.write_text("#!/usr/bin/env bash\n" + script, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def _start_health_server(status_code: int = 200, body: bytes = b'{"status":"ok"}'):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(status_code)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):  # noqa: A002
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, f"http://127.0.0.1:{port}/health"
+
+
+def _venv_root() -> Path:
+    return Path(sys.prefix)
+
+
+def _base_env(
+    tmp_path: Path, app_dir: Path, health_url: str, *, systemctl_log: Path | None = None
+) -> dict[str, str]:
+    log_line = f'echo "$*" >> "{systemctl_log}"\n' if systemctl_log else ""
+    systemctl = _make_fake_bin(tmp_path, "fake-systemctl", f"{log_line}exit 0\n")
+    journalctl = _make_fake_bin(tmp_path, "fake-journalctl", "exit 0\n")
+    return os.environ | {
+        "APP_DIR": str(app_dir),
+        "UNIT_DEST": str(tmp_path / "bus-tracker.service"),
+        "HEALTH_URL": health_url,
+        "HEALTH_TIMEOUT_SEC": "2",
+        "VENV_SOURCE": str(_venv_root()),
+        "SKIP_CHOWN": "1",
+        "SYSTEMCTL_CMD": str(systemctl),
+        "JOURNALCTL_CMD": str(journalctl),
+    }
+
+
+def test_install_release_rejects_unsafe_env_before_touching_running_release(tmp_path: Path):
+    stage = _make_stage(tmp_path)
+    app_dir = tmp_path / "opt"
+    prev_release = app_dir / "releases" / "prev-good"
+    prev_release.mkdir(parents=True)
+    (app_dir / "current").symlink_to(prev_release)
+    env_file = app_dir / ".env"
+    env_file.write_text(
+        "BASE_URL=https://transit.example.com\nAPP_SECRET_KEY=change-me-to-a-long-random-string\n",
+        encoding="utf-8",
+    )
+    systemctl_log = tmp_path / "systemctl.log"
+
+    server, url = _start_health_server()
+    try:
+        res = subprocess.run(
+            ["bash", str(INSTALL_SCRIPT), str(stage)],
+            env=_base_env(tmp_path, app_dir, url, systemctl_log=systemctl_log),
+            capture_output=True,
+            text=True,
+        )
+    finally:
+        server.shutdown()
+
+    assert res.returncode != 0
+    assert "Configuration check failed:" in res.stderr
+    assert "APP_SECRET_KEY" in res.stderr
+    assert not systemctl_log.exists()
+    # Previous release pointer is untouched, and no failed release dir was left behind.
+    assert (app_dir / "current").resolve() == prev_release.resolve()
+    assert [p.name for p in (app_dir / "releases").iterdir()] == ["prev-good"]
+
+
+def test_install_release_creates_mode_700_data_dir_and_vacuum_backup_with_wal(tmp_path: Path):
+    stage = _make_stage(tmp_path)
+    app_dir = tmp_path / "opt"
+    data_dir = app_dir / "data"
+    data_dir.mkdir(parents=True)
+    data_dir.chmod(0o755)  # simulate legacy world-readable folder from old setup.sh
+
+    # Populate WAL-mode SQLite DB and keep an open write-ahead transaction's WAL file present
+    db_path = data_dir / "bus_tracker.db"
+    db = Database(db_path)
+    user = db.upsert_user("owner@example.com")
+    with db.batch():
+        for i in range(25):
+            db.set_kv(f"k{i}", f"v{i}")
+
+    env_file = app_dir / ".env"
+    env_file.write_text(
+        f"BASE_URL=https://transit.example.com\n"
+        f"APP_SECRET_KEY={'s' * 48}\n"
+        f"ALLOW_DEV_AUTH=false\n"
+        f"DATA_DIR={data_dir}\n",
+        encoding="utf-8",
+    )
+
+    server, url = _start_health_server()
+    try:
+        res = subprocess.run(
+            ["bash", str(INSTALL_SCRIPT), str(stage)],
+            env=_base_env(tmp_path, app_dir, url),
+            capture_output=True,
+            text=True,
+        )
+    finally:
+        server.shutdown()
+
+    assert res.returncode == 0, res.stderr
+    assert stat.S_IMODE(data_dir.stat().st_mode) == 0o700
+    assert (app_dir / "current").is_symlink()
+
+    backups = list((data_dir / "backups").glob("bus_tracker-*.db"))
+    assert len(backups) == 1
+    assert stat.S_IMODE(backups[0].stat().st_mode) == 0o600
+    conn = sqlite3.connect(backups[0])
+    try:
+        count = conn.execute("SELECT COUNT(*) FROM kv_state").fetchone()[0]
+        email = conn.execute("SELECT email FROM users WHERE id = ?", (user["id"],)).fetchone()[0]
+    finally:
+        conn.close()
+    assert count == 25
+    assert email == "owner@example.com"
+
+
+def test_install_release_rolls_back_current_unit_and_env_when_health_fails(tmp_path: Path):
+    stage = _make_stage(tmp_path)
+    app_dir = tmp_path / "opt"
+    prev_release = app_dir / "releases" / "prev-good"
+    prev_release.mkdir(parents=True)
+    (app_dir / "current").symlink_to(prev_release)
+
+    unit_dest = tmp_path / "bus-tracker.service"
+    unit_dest.write_text("# previous unit\n", encoding="utf-8")
+
+    env_file = app_dir / ".env"
+    old_env = f"BASE_URL=https://transit.example.com\nAPP_SECRET_KEY={'a' * 48}\n"
+    env_file.write_text(old_env, encoding="utf-8")
+
+    incoming_env = app_dir / ".env.incoming"
+    incoming_env.write_text(
+        f"BASE_URL=https://transit.example.com\nAPP_SECRET_KEY={'b' * 48}\n",
+        encoding="utf-8",
+    )
+    systemctl_log = tmp_path / "systemctl.log"
+
+    server, url = _start_health_server(status_code=503, body=b'{"status":"bad"}')
+    try:
+        env = _base_env(tmp_path, app_dir, url, systemctl_log=systemctl_log) | {
+            "ENV_INCOMING": str(incoming_env)
+        }
+        res = subprocess.run(
+            ["bash", str(INSTALL_SCRIPT), str(stage)],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+    finally:
+        server.shutdown()
+
+    assert res.returncode != 0
+    assert "Health check failed" in res.stderr
+    assert "rolling back" in res.stderr
+    calls = systemctl_log.read_text(encoding="utf-8").splitlines()
+    assert calls.count("restart bus-tracker") == 2
+    assert (app_dir / "current").resolve() == prev_release.resolve()
+    assert unit_dest.read_text(encoding="utf-8") == "# previous unit\n"
+    assert env_file.read_text(encoding="utf-8") == old_env
+    assert not incoming_env.exists()
+    assert [p.name for p in (app_dir / "releases").iterdir()] == ["prev-good"]
+
+
+def test_update_script_never_copies_env_to_tmp():
+    text = (REPO_ROOT / "deploy" / "update.sh").read_text(encoding="utf-8")
+    assert "scp" not in text
+    assert "/tmp" not in text
+    assert ".env.incoming" in text
