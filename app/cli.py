@@ -50,8 +50,20 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     settings = load_settings()
+    norm_email = args.email.strip().lower()
+    allowed = set(settings.allowed_google_emails)
+    if settings.allow_dev_auth and settings.dev_auth_email:
+        allowed.add(settings.dev_auth_email)
+    if not norm_email or norm_email not in allowed:
+        print(
+            f"Error: '{args.email}' is not in ALLOWED_GOOGLE_EMAILS. "
+            "Check for a typo or add the address to ALLOWED_GOOGLE_EMAILS in .env.",
+            file=sys.stderr,
+        )
+        return 1
+
     db = Database(settings.db_path)
-    user = db.upsert_user(args.email)
+    user = db.upsert_user(norm_email)
 
     if args.command == "import-legacy":
         raw = args.file.read_bytes()

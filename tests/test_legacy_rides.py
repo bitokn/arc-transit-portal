@@ -79,6 +79,7 @@ def test_lines_that_cannot_be_used_are_listed(
     assert f"Skipped: {complaint}" in run["summary_text"]
 
     monkeypatch.setenv("DATA_DIR", str(tmp_path / "cli"))
+    monkeypatch.setenv("ALLOWED_GOOGLE_EMAILS", "owner@example.com")
     (tmp_path / name).write_text(content, encoding="utf-8")
     exit_code = main(["import-legacy", str(tmp_path / name), "--email", "owner@example.com"])
     assert f"Skipped: {complaint}" in capsys.readouterr().out

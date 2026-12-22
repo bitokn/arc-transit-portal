@@ -678,3 +678,22 @@ class Database:
                 (user_id, limit),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def mark_abandoned_runs_failed(self) -> int:
+        """Marks any sync runs left in 'running' state after a restart or crash as 'error'."""
+        now = utc_now_iso()
+        msg = "Interrupted before completion (server restarted)."
+        with self.connection() as conn:
+            cur = conn.execute(
+                """
+                UPDATE sync_runs
+                SET status = 'error',
+                    finished_at = COALESCE(finished_at, ?),
+                    summary_text = CASE WHEN summary_text = '' THEN ? ELSE summary_text END,
+                    error_message = COALESCE(error_message, ?)
+                WHERE status = 'running'
+                """,
+                (now, msg, msg),
+            )
+            return int(cur.rowcount)
+

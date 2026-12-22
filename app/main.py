@@ -176,6 +176,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         logger.warning("MYARC_OWNER_EMAILS is not set, so nobody can start a myarc.ca sync.")
     logging.getLogger("uvicorn.access").addFilter(_hide_widget_token)
     db = Database(cfg.db_path)
+    abandoned = db.mark_abandoned_runs_failed()
+    if abandoned:
+        logger.warning("Marked %d interrupted sync run(s) as error on startup.", abandoned)
     auth = AuthManager(cfg, db)
 
     app = FastAPI(
