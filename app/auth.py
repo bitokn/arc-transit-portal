@@ -142,8 +142,19 @@ class AuthManager:
             display_name=profile.get("name") or "",
         )
 
+    def _session_version_key(self, user_id: int) -> str:
+        return f"session_version:{user_id}"
+
+    def _session_version(self, user_id: int) -> str:
+        return self.db.get_kv(self._session_version_key(user_id)) or ""
+
+    def revoke_user_sessions(self, user_id: int) -> None:
+        """Rotates the user's session version so existing cookies stop working on every device."""
+        self.db.set_kv(self._session_version_key(user_id), secrets.token_urlsafe(16))
+
     def set_session_cookie(self, response: Response, user: dict[str, Any]) -> None:
-        token = self.session_signer.dumps({"uid": user["id"], "email": user["email"]})
+        sv = self._session_version(user["id"])
+        token = self.session_signer.dumps({"uid": user["id"], "email": user["email"], "sv": sv})
         response.set_cookie(
             key=SESSION_COOKIE,
             value=token,
@@ -176,6 +187,12 @@ class AuthManager:
             return None
         # Re-verify allowlist on every request so revoking an email takes effect immediately
         if not (self.is_email_allowed(user["email"]) or self._is_dev_user(user["email"])):
+            return None
+        expected_sv = self._session_version(user["id"])
+        cookie_sv = payload.get("sv")
+        if cookie_sv is None:
+            cookie_sv = ""
+        if not isinstance(cookie_sv, str) or not secrets.compare_digest(cookie_sv, expected_sv):
             return None
         return user
 

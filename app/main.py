@@ -375,7 +375,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"ok": True, "email": user["email"]}
 
     @app.post("/auth/logout")
-    def auth_logout(response: Response) -> dict[str, bool]:
+    def auth_logout(request: Request, response: Response) -> dict[str, bool]:
+        user = auth.get_current_user(request)
+        if user:
+            auth.revoke_user_sessions(user["id"])
         auth.clear_session_cookie(response)
         return {"ok": True}
 
