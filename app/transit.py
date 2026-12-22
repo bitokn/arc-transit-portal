@@ -29,6 +29,13 @@ def is_suspicious_stop(name: str | None) -> bool:
     return normalize_stop_name(name) in BAD_STOP_NAMES
 
 
+LRT_STOP_ALIASES: dict[str, str] = {
+    "buffalo crossing station": "government station",
+    "nait - blatchford market station": "nait blatchford market station",
+    "churchill stop": "churchill station",
+}
+
+
 @dataclass(frozen=True)
 class RoutePattern:
     """A single ordered stop sequence for an ETS bus route or LRT line."""
@@ -74,6 +81,9 @@ class RoutePattern:
 
     def connects(self, norm_entry: str, norm_exit: str) -> bool:
         """Same as matches(), for names that are already normalized."""
+        if self.is_lrt:
+            norm_entry = LRT_STOP_ALIASES.get(norm_entry, norm_entry)
+            norm_exit = LRT_STOP_ALIASES.get(norm_exit, norm_exit)
         if not norm_entry or not norm_exit or norm_entry == norm_exit:
             return False
         if norm_entry not in self.stop_set or norm_exit not in self.stop_set:
@@ -87,11 +97,19 @@ class RoutePattern:
 
 
 def build_lrt_patterns() -> list[RoutePattern]:
-    """Hardcoded Edmonton LRT lines (names match historical records for continuity)."""
+    """Edmonton LRT lines with all passenger stations verified against ETS GTFS 261126_1307.
+
+    - Capital Line includes McKernan Belgravia Station and Coliseum Station.
+    - Valley Line includes Muttart Stop, Avonmore Stop, Millbourne Woodvale Stop, and Grey Nuns Stop.
+    - Metro Line currently terminates at NAIT Blatchford Market Station (not Blatchford Gate).
+    - GTFS spelling variants (Buffalo Crossing Station, NAIT - Blatchford Market Station,
+      Churchill Stop) resolve via LRT_STOP_ALIASES.
+    """
     capital_stops = [
         "Century Park Station",
         "Southgate Station",
         "South Campus Ft Edmonton Station",
+        "McKernan Belgravia Station",
         "Health Sciences Jubilee Station",
         "University Station",
         "Government Station",
@@ -100,6 +118,7 @@ def build_lrt_patterns() -> list[RoutePattern]:
         "Central Station",
         "Churchill Station",
         "Stadium Station",
+        "Coliseum Station",
         "Belvedere Station",
         "Clareview Station",
     ]
@@ -119,10 +138,14 @@ def build_lrt_patterns() -> list[RoutePattern]:
         "102 Street Stop",
         "Churchill Station",
         "Quarters Stop",
+        "Muttart Stop",
         "Strathearn Stop",
         "Holyrood Stop",
         "Bonnie Doon Stop",
+        "Avonmore Stop",
         "Davies Station",
+        "Millbourne Woodvale Stop",
+        "Grey Nuns Stop",
         "Mill Woods Stop",
     ]
 

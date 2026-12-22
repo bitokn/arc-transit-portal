@@ -52,6 +52,12 @@ export function isSuspiciousStop(name) {
   return BAD_STOP_NAMES.has(normalizeStopName(name));
 }
 
+export const LRT_STOP_ALIASES = {
+  "buffalo crossing station": "government station",
+  "nait - blatchford market station": "nait blatchford market station",
+  "churchill stop": "churchill station",
+};
+
 export class RoutePattern {
   constructor(route, direction, stops, isLrt = false) {
     this.route = route;
@@ -78,6 +84,10 @@ export class RoutePattern {
 
   /** Same as matches(), for names that are already normalized. */
   connects(normEntry, normExit) {
+    if (this.isLrt) {
+      normEntry = LRT_STOP_ALIASES[normEntry] ?? normEntry;
+      normExit = LRT_STOP_ALIASES[normExit] ?? normExit;
+    }
     if (!normEntry || !normExit || normEntry === normExit) {
       return false;
     }
@@ -97,17 +107,23 @@ export class RoutePattern {
   }
 
   canonicalStopName(stop) {
-    const norm = normalizeStopName(stop);
+    let norm = normalizeStopName(stop);
+    if (this.isLrt) norm = LRT_STOP_ALIASES[norm] ?? norm;
     const idx = this.normalizedStops.indexOf(norm);
     return idx !== -1 ? this.stops[idx] : stop;
   }
 }
 
+/**
+ * Edmonton LRT lines with all passenger stations verified against ETS GTFS 261126_1307.
+ * Matches app/transit.py:build_lrt_patterns() exactly.
+ */
 export function buildLrtPatterns() {
   const capitalStops = [
     "Century Park Station",
     "Southgate Station",
     "South Campus Ft Edmonton Station",
+    "McKernan Belgravia Station",
     "Health Sciences Jubilee Station",
     "University Station",
     "Government Station",
@@ -116,6 +132,7 @@ export function buildLrtPatterns() {
     "Central Station",
     "Churchill Station",
     "Stadium Station",
+    "Coliseum Station",
     "Belvedere Station",
     "Clareview Station",
   ];
@@ -135,10 +152,14 @@ export function buildLrtPatterns() {
     "102 Street Stop",
     "Churchill Station",
     "Quarters Stop",
+    "Muttart Stop",
     "Strathearn Stop",
     "Holyrood Stop",
     "Bonnie Doon Stop",
+    "Avonmore Stop",
     "Davies Station",
+    "Millbourne Woodvale Stop",
+    "Grey Nuns Stop",
     "Mill Woods Stop",
   ];
 

@@ -341,6 +341,48 @@
       ]
     },
     {
+      "name": "Capital Line includes McKernan Belgravia and Coliseum stations",
+      "steps": [
+        {"import": [
+          "Jan-15-2030,09:05 AM,Usage,Pass Use On Exit,Coliseum Station,ETS,ETS LRT,Pass,,",
+          "Jan-15-2030,08:45 AM,Usage,Pass Use On Entry,McKernan Belgravia Station,ETS,ETS LRT,Pass,,"
+        ]}
+      ],
+      "rides": [
+        {"raw_entry_time": "2030-01-15T08:45:00", "route": "Capital Line", "direction": "Clareview", "status": "confirmed"}
+      ]
+    },
+    {
+      "name": "Valley Line includes Muttart, Avonmore, Millbourne Woodvale and Grey Nuns stops",
+      "steps": [
+        {"import": [
+          "Jan-15-2030,05:25 PM,Usage,Pass Use On Exit,Avonmore Stop,ETS,ETS LRT,Pass,,",
+          "Jan-15-2030,05:10 PM,Usage,Pass Use On Entry,Millbourne Woodvale Stop,ETS,ETS LRT,Pass,,",
+          "Jan-15-2030,09:05 AM,Usage,Pass Use On Exit,Grey Nuns Stop,ETS,ETS LRT,Pass,,",
+          "Jan-15-2030,08:45 AM,Usage,Pass Use On Entry,Muttart Stop,ETS,ETS LRT,Pass,,"
+        ]}
+      ],
+      "rides": [
+        {"raw_entry_time": "2030-01-15T08:45:00", "route": "Valley Line", "direction": "Mill Woods", "status": "confirmed"},
+        {"raw_entry_time": "2030-01-15T17:10:00", "route": "Valley Line", "direction": "102 Street", "status": "confirmed"}
+      ]
+    },
+    {
+      "name": "Buffalo Crossing Station matches the trunk LRT lines",
+      "steps": [
+        {"import": [
+          "Jan-15-2030,09:30 AM,Usage,Pass Use On Exit,NAIT - Blatchford Market Station,ETS,ETS LRT,Pass,,",
+          "Jan-15-2030,09:15 AM,Usage,Pass Use On Entry,Buffalo Crossing Station,ETS,ETS LRT,Pass,,",
+          "Jan-15-2030,08:58 AM,Usage,Pass Use On Exit,Coliseum Station,ETS,ETS LRT,Pass,,",
+          "Jan-15-2030,08:45 AM,Usage,Pass Use On Entry,Buffalo Crossing Station,ETS,ETS LRT,Pass,,"
+        ]}
+      ],
+      "rides": [
+        {"raw_entry_time": "2030-01-15T08:45:00", "route": "Capital Line", "direction": "Clareview", "status": "confirmed"},
+        {"raw_entry_time": "2030-01-15T09:15:00", "route": "Metro Line", "direction": "NAIT", "status": "confirmed"}
+      ]
+    },
+    {
       "name": "an LRT tap never matches a bus route",
       "steps": [
         {"import": [
