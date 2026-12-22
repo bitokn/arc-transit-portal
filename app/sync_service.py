@@ -11,6 +11,7 @@ from app.analyzer import HistoricalAnalyzer
 from app.arc_client import (
     ArcAuthError,
     ArcFetchError,
+    ArcFormatError,
     RawTap,
     fetch_arc_exports,
     parse_arc_csv_bytes,
@@ -274,6 +275,7 @@ def ingest_arc_csvs(
     auto_pick_first: bool = False,
     allow_time_shift: bool = False,
     patterns_override: list[RoutePattern] | None = None,
+    extra_notes: list[str] | None = None,
 ) -> dict[str, Any]:
     """Pairs each Arc card's CSV stream independently, then matches and upserts in one sync run."""
     source_name = ", ".join(name for name, _ in csv_exports) if csv_exports else "export.csv"
@@ -295,23 +297,43 @@ def ingest_arc_csvs(
             )
 
         paired: list[PairedTap] = []
-        tap_warnings: list[str] = []
+        partial_failures: list[str] = list(extra_notes or [])
+        tap_warnings: list[str] = list(partial_failures)
+        parsed_cards = 0
+        parse_errors: list[ArcFormatError] = []
         for export_name, csv_bytes in csv_exports:
-            taps = parse_arc_csv_bytes(csv_bytes)
+            try:
+                taps = parse_arc_csv_bytes(csv_bytes)
+            except ArcFormatError as exc:
+                if len(csv_exports) == 1:
+                    raise
+                parse_errors.append(exc)
+                failure_msg = f"Failed to read {export_name}: {exc}"
+                partial_failures.append(failure_msg)
+                tap_warnings.append(failure_msg)
+                continue
+            parsed_cards += 1
             card_paired, card_warnings = pair_taps(taps)
             paired.extend(card_paired)
             if len(csv_exports) > 1:
                 tap_warnings.extend(f"[{export_name}] {w}" for w in card_warnings)
             else:
                 tap_warnings.extend(card_warnings)
+        if parsed_cards == 0 and parse_errors:
+            raise parse_errors[0]
         paired.sort(key=lambda p: p.entry.timestamp)
 
+        run_status = "warning" if partial_failures else "ok"
+        partial_error = "; ".join(partial_failures) if partial_failures else None
+
         if not paired:
-            summary = f"Export: {source_name}\nNo transit rides found in this export."
+            empty_lines = [f"Export: {source_name}", "No transit rides found in this export."]
+            empty_lines.extend(f"Note: {w}" for w in tap_warnings)
             return db.finish_sync_run(
                 run_id,
-                status="ok",
-                summary_text=summary,
+                status=run_status,
+                summary_text="\n".join(empty_lines),
+                error_message=partial_error,
             )
 
         # Check for myarc ±1h shift bug against existing rides in the same window
@@ -417,13 +439,14 @@ def ingest_arc_csvs(
 
         return db.finish_sync_run(
             run_id,
-            status="ok",
+            status=run_status,
             added_count=added,
             upgraded_count=upgraded,
             skipped_count=skipped,
             disambiguate_count=disambiguate_count,
             review_count=review_count,
             summary_text="\n".join(log_lines),
+            error_message=partial_error,
         )
     except Exception as exc:
         logger.exception("Sync run %s failed", run_id)
@@ -561,8 +584,15 @@ def run_arc_fetch_sync(
         db, user_id, settings.today_local(), date_from=date_from, date_to=date_to
     )
 
+    card_failures: list[str] = []
     try:
-        exports = fetch_arc_exports(settings.myarc_email, settings.myarc_password, start, end)
+        exports = fetch_arc_exports(
+            settings.myarc_email,
+            settings.myarc_password,
+            start,
+            end,
+            failures_out=card_failures,
+        )
         clear_myarc_cooldown(db)
     except ArcAuthError as exc:
         record_myarc_auth_failure(db, settings.myarc_lockout_cooldown_minutes)
@@ -597,4 +627,5 @@ def run_arc_fetch_sync(
         refresh_gtfs=refresh_gtfs,
         auto_pick_first=auto_pick_first,
         allow_time_shift=allow_time_shift,
+        extra_notes=card_failures,
     )

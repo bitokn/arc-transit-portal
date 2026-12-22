@@ -8,7 +8,7 @@ import io
 import os
 import re
 from dataclasses import dataclass
-from urllib.parse import urljoin
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 import requests
 from bs4 import BeautifulSoup
@@ -104,22 +104,37 @@ def login_myarc(
     return resp.text
 
 
-def find_card_history_links(overview_html: str) -> list[str]:
-    """Finds all distinct Arc card transaction-history links on the account overview page."""
+def _card_label(href: str, link_text: str) -> str:
+    card_id = (parse_qs(urlsplit(href).query).get("card") or [""])[0].strip()
+    text = " ".join(link_text.split())
+    if text and card_id:
+        return text if card_id in text else f"{text} (card {card_id})"
+    if card_id:
+        return f"card {card_id}"
+    return text or href
+
+
+def _find_card_links_with_labels(overview_html: str) -> list[tuple[str, str]]:
+    """Finds all distinct Arc card transaction-history links with human-readable labels."""
     soup = BeautifulSoup(overview_html, "html.parser")
-    links: list[str] = []
+    cards: list[tuple[str, str]] = []
     seen: set[str] = set()
     for tag in soup.find_all("a", href=re.compile(r"transaction-history\?card=")):
         href = str(tag.get("href") or "").strip()
         if href and href not in seen:
             seen.add(href)
-            links.append(href)
-    if not links:
+            cards.append((href, _card_label(href, tag.get_text(" ", strip=True))))
+    if not cards:
         raise ArcFetchError(
             "No Arc card transaction-history link found on account overview; "
             "the site may have changed."
         )
-    return links
+    return cards
+
+
+def find_card_history_links(overview_html: str) -> list[str]:
+    """Finds all distinct Arc card transaction-history links on the account overview page."""
+    return [href for href, _ in _find_card_links_with_labels(overview_html)]
 
 
 def open_export_page(
@@ -200,8 +215,13 @@ def fetch_arc_exports(
     base_url: str = BASE_URL,
     login_url: str = LOGIN_URL,
     export_url: str = EXPORT_URL,
+    failures_out: list[str] | None = None,
 ) -> list[tuple[str, bytes]]:
-    """Logs in to myarc.ca once and downloads the CSV export for every Arc card on the account."""
+    """Logs in to myarc.ca once and downloads the CSV export for every Arc card on the account.
+
+    If one card fails while others succeed, returns the successful exports and appends a message
+    naming each failed card to ``failures_out``. Raises ArcFetchError only if every card fails.
+    """
     if not email or not password:
         raise ArcFetchError(
             "MYARC_EMAIL and MYARC_PASSWORD are not configured in .env on the server."
@@ -212,13 +232,23 @@ def fetch_arc_exports(
     try:
         sess.headers["User-Agent"] = "Mozilla/5.0 (arc-transit-portal)"
         overview_html = login_myarc(sess, email, password, login_url=login_url)
-        card_hrefs = find_card_history_links(overview_html)
+        card_links = _find_card_links_with_labels(overview_html)
         exports: list[tuple[str, bytes]] = []
-        for href in card_hrefs:
-            export_html = open_export_page(sess, overview_html, base_url=base_url, card_href=href)
-            exports.append(
-                download_export_csv(sess, export_html, start, end, export_url=export_url)
-            )
+        failures: list[str] = []
+        for href, label in card_links:
+            try:
+                export_html = open_export_page(
+                    sess, overview_html, base_url=base_url, card_href=href
+                )
+                exports.append(
+                    download_export_csv(sess, export_html, start, end, export_url=export_url)
+                )
+            except ArcFetchError as exc:
+                failures.append(f"Failed to export {label}: {exc}")
+        if failures_out is not None:
+            failures_out.extend(failures)
+        if not exports:
+            raise ArcFetchError("; ".join(failures))
         return exports
     finally:
         if own_session:

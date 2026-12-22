@@ -330,9 +330,10 @@ def test_sync_notes_when_bus_rides_fall_outside_timetable_dates(tmp_path: Path):
 
 
 class _MultiCardFakeSession:
-    def __init__(self, card_csvs: dict[str, str]):
+    def __init__(self, card_csvs: dict[str, str], *, failing_cards: set[str] | None = None):
         self.headers: dict[str, str] = {}
         self.card_csvs = card_csvs
+        self.failing_cards = failing_cards or set()
         self.active_card: str | None = None
         self.login_posts = 0
 
@@ -368,6 +369,8 @@ class _MultiCardFakeSession:
             )
         if data.get("__EVENTTARGET") == EXPORT_BUTTON:
             assert self.active_card is not None
+            if self.active_card in self.failing_cards:
+                return _FakeResponse(text="<html><body>No export available</body></html>")
             return _FakeResponse(
                 content=self.card_csvs[self.active_card].encode("utf-8"),
                 headers={
@@ -422,3 +425,47 @@ def test_myarc_fetches_all_cards_and_pairs_each_card_independently(tmp_path: Pat
     # Card 2's LRT ride paired cleanly
     assert by_entry["Corona Station"]["exit_stop"] == "University Station"
     assert by_entry["Corona Station"]["status"] == "needs_disambiguation"
+
+
+def test_myarc_partial_card_failure_saves_other_cards_and_names_failed_card(tmp_path: Path):
+    card1_csv = ARC_HEADER + tap("08:58 AM", "exit", STOP_B) + tap("08:45 AM", "entry", STOP_A)
+    sess = _MultiCardFakeSession(
+        {"111": card1_csv, "222": ""},
+        failing_cards={"222"},
+    )
+    settings = _make_settings(tmp_path)
+    db = Database(settings.db_path)
+    user = db.upsert_user("owner@example.com")
+
+    with patch("app.arc_client.requests.Session", return_value=sess):
+        run = run_arc_fetch_sync(
+            db,
+            settings,
+            user["id"],
+            date_from=dt.date(2030, 1, 14),
+            date_to=dt.date(2030, 1, 16),
+            refresh_gtfs=False,
+        )
+
+    assert run["status"] == "warning"
+    assert run["added_count"] == 1
+    assert "Card 222" in (run["summary_text"] or "")
+    assert "Card 222" in (run["error_message"] or "")
+    rides = db.list_rides(user["id"], month="2030-01")
+    assert len(rides) == 1
+    assert rides[0]["route"] == "5"
+
+    # When every card fails, the run still ends in error naming each failed card.
+    all_fail_sess = _MultiCardFakeSession({"111": "", "222": ""}, failing_cards={"111", "222"})
+    with patch("app.arc_client.requests.Session", return_value=all_fail_sess):
+        err_run = run_arc_fetch_sync(
+            db,
+            settings,
+            user["id"],
+            date_from=dt.date(2030, 1, 14),
+            date_to=dt.date(2030, 1, 16),
+            refresh_gtfs=False,
+        )
+    assert err_run["status"] == "error"
+    assert "Card 111" in (err_run["summary_text"] or "")
+    assert "Card 222" in (err_run["summary_text"] or "")
