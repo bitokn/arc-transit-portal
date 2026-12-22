@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 BAD_STOP_NAMES = frozenset({"", "unknown", "rsfs default location"})
 _BAY_RE = re.compile(r"\s+Bay\s+(\w+)$", flags=re.IGNORECASE)
@@ -29,6 +29,13 @@ def is_suspicious_stop(name: str | None) -> bool:
     return normalize_stop_name(name) in BAD_STOP_NAMES
 
 
+LRT_STOP_ALIASES: dict[str, str] = {
+    "buffalo crossing station": "government station",
+    "nait - blatchford market station": "nait blatchford market station",
+    "churchill stop": "churchill station",
+}
+
+
 @dataclass(frozen=True)
 class RoutePattern:
     """A single ordered stop sequence for an ETS bus route or LRT line."""
@@ -38,6 +45,11 @@ class RoutePattern:
     stops: tuple[str, ...]
     normalized_stops: tuple[str, ...]
     is_lrt: bool = False
+    # Lets connects() rule out almost every pattern without walking its stops.
+    stop_set: frozenset[str] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "stop_set", frozenset(self.normalized_stops))
 
     @classmethod
     def create(
@@ -65,9 +77,16 @@ class RoutePattern:
         1. Rejects entry == exit (preventing stuck-terminal taps from silently matching).
         2. Checks every occurrence of entry_stop (properly handling loop routes).
         """
-        norm_entry = normalize_stop_name(entry_stop)
-        norm_exit = normalize_stop_name(exit_stop)
+        return self.connects(normalize_stop_name(entry_stop), normalize_stop_name(exit_stop))
+
+    def connects(self, norm_entry: str, norm_exit: str) -> bool:
+        """Same as matches(), for names that are already normalized."""
+        if self.is_lrt:
+            norm_entry = LRT_STOP_ALIASES.get(norm_entry, norm_entry)
+            norm_exit = LRT_STOP_ALIASES.get(norm_exit, norm_exit)
         if not norm_entry or not norm_exit or norm_entry == norm_exit:
+            return False
+        if norm_entry not in self.stop_set or norm_exit not in self.stop_set:
             return False
 
         for idx, stop in enumerate(self.normalized_stops):
@@ -78,11 +97,20 @@ class RoutePattern:
 
 
 def build_lrt_patterns() -> list[RoutePattern]:
-    """Hardcoded Edmonton LRT lines (names match historical records for continuity)."""
+    """Edmonton LRT lines with all passenger stations verified against ETS GTFS 261126_1307.
+
+    - Capital Line includes McKernan Belgravia Station and Coliseum Station.
+    - Valley Line includes Muttart Stop, Avonmore Stop, Millbourne Woodvale Stop,
+      and Grey Nuns Stop.
+    - Metro Line currently terminates at NAIT Blatchford Market Station (not Blatchford Gate).
+    - GTFS spelling variants (Buffalo Crossing Station, NAIT - Blatchford Market Station,
+      Churchill Stop) resolve via LRT_STOP_ALIASES.
+    """
     capital_stops = [
         "Century Park Station",
         "Southgate Station",
         "South Campus Ft Edmonton Station",
+        "McKernan Belgravia Station",
         "Health Sciences Jubilee Station",
         "University Station",
         "Government Station",
@@ -91,6 +119,7 @@ def build_lrt_patterns() -> list[RoutePattern]:
         "Central Station",
         "Churchill Station",
         "Stadium Station",
+        "Coliseum Station",
         "Belvedere Station",
         "Clareview Station",
     ]
@@ -110,10 +139,14 @@ def build_lrt_patterns() -> list[RoutePattern]:
         "102 Street Stop",
         "Churchill Station",
         "Quarters Stop",
+        "Muttart Stop",
         "Strathearn Stop",
         "Holyrood Stop",
         "Bonnie Doon Stop",
+        "Avonmore Stop",
         "Davies Station",
+        "Millbourne Woodvale Stop",
+        "Grey Nuns Stop",
         "Mill Woods Stop",
     ]
 
@@ -136,32 +169,22 @@ def find_matching_routes(
 ) -> list[tuple[str, str]]:
     """Returns deduplicated (route, direction) candidates matching entry -> exit.
 
-    When is_lrt is known from Arc's Service Type (ETS LRT vs ETS Local), restricts
-    search to that mode first, falling back to all modes only if nothing matches.
+    When is_lrt is known from Arc's Service Type (ETS LRT vs ETS Local), only that mode can match:
+    a bus route that happens to link two stations is not what an LRT rider took.
     """
     if is_suspicious_stop(entry_stop) or is_suspicious_stop(exit_stop):
         return []
-    if normalize_stop_name(entry_stop) == normalize_stop_name(exit_stop):
+    # Normalize once per ride, not once per pattern: there are over 500 patterns.
+    norm_entry = normalize_stop_name(entry_stop)
+    norm_exit = normalize_stop_name(exit_stop)
+    if norm_entry == norm_exit:
         return []
 
-    def _search(subset: list[RoutePattern]) -> list[tuple[str, str]]:
-        seen: set[tuple[str, str]] = set()
-        matches: list[tuple[str, str]] = []
-        for pattern in subset:
-            key = (pattern.route, pattern.direction)
-            if key in seen:
-                continue
-            if pattern.matches(entry_stop, exit_stop):
-                seen.add(key)
-                matches.append(key)
-        return matches
-
-    if is_lrt is not None:
-        preferred = [p for p in patterns if p.is_lrt == is_lrt]
-        mode_matches = _search(preferred)
-        if mode_matches:
-            return mode_matches
-        other = [p for p in patterns if p.is_lrt != is_lrt]
-        return _search(other)
-
-    return _search(patterns)
+    matches: list[tuple[str, str]] = []
+    for pattern in patterns:
+        if is_lrt is not None and pattern.is_lrt != is_lrt:
+            continue
+        key = (pattern.route, pattern.direction)
+        if key not in matches and pattern.connects(norm_entry, norm_exit):
+            matches.append(key)
+    return matches

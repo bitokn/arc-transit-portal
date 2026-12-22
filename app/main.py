@@ -6,21 +6,30 @@ import csv
 import datetime as dt
 import io
 import logging
+import re
 import secrets
-import time
-from collections import defaultdict
+from html import escape
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
-from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
+from fastapi import (
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+)
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from app.auth import AuthManager
 from app.calendar_render import (
     build_month_calendar_payload,
-    build_month_calendar_payload_from_rides,
     render_calendar_png,
 )
 from app.config import Settings, load_settings
@@ -31,13 +40,22 @@ from app.legacy_import import (
     import_legacy_bundle_json,
     import_legacy_month_csv,
 )
+from app.limits import (
+    FORM_OVERHEAD_BYTES,
+    MAX_OTHER_BODY_BYTES,
+    MAX_UPLOAD_BYTES,
+    BodyLimitMiddleware,
+    read_upload,
+)
+from app.ride_rules import InvalidEdit
+from app.security import SecurityHeadersMiddleware
 from app.sync_service import (
     check_myarc_cooldown,
     clear_myarc_cooldown,
     compute_default_fetch_range,
     format_ride_line,
     ingest_arc_csv,
-    parse_arc_csv_stateless,
+    refresh_queue_analysis,
     run_arc_fetch_sync,
 )
 from app.widget import build_widget_payload, render_widget_calendar_strip_png
@@ -45,10 +63,26 @@ from app.widget import build_widget_payload, render_widget_calendar_strip_png
 logger = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).parent / "static"
 
-PUBLIC_MAX_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB max per CSV upload
-PUBLIC_RATE_LIMIT_REQUESTS = 30
-PUBLIC_RATE_LIMIT_WINDOW_SECONDS = 60.0
-PUBLIC_MAX_PNG_RIDES = 500
+_WIDGET_TOKEN_IN_URL = re.compile(r"([?&]token=)[^&\s]+")
+
+# Google's error codes look like "access_denied". Anything else in ?error= did not come from Google.
+_OAUTH_ERROR_CODE = re.compile(r"[a-z_]{1,64}")
+
+
+class _HideWidgetToken(logging.Filter):
+    """Widget apps such as KWGT load a plain URL, so the token is part of it. The access log would
+    keep it for anyone who reads the log."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple):
+            record.args = tuple(
+                _WIDGET_TOKEN_IN_URL.sub(r"\1***", arg) if isinstance(arg, str) else arg
+                for arg in record.args
+            )
+        return True
+
+
+_hide_widget_token = _HideWidgetToken()
 
 
 class FetchSyncRequest(BaseModel):
@@ -65,6 +99,8 @@ class DisambiguateRequest(BaseModel):
 
 
 class RidePatchRequest(BaseModel):
+    """Only the fields that are sent change. Null or "" clears one."""
+
     route: str | None = None
     direction: str | None = None
     entry_stop: str | None = None
@@ -72,17 +108,21 @@ class RidePatchRequest(BaseModel):
     start_time: str | None = None
     end_time: str | None = None
     note: str | None = None
-    status: str | None = None
+    status: (
+        Literal["confirmed", "needs_disambiguation", "needs_review", "incomplete", "deleted"] | None
+    ) = None
 
 
-class DeleteRideRequest(BaseModel):
-    note: str = ""
-
-
-class PublicRenderPngRequest(BaseModel):
-    year: int = Field(..., ge=2000, le=2100)
-    month: int = Field(..., ge=1, le=12)
-    rides: list[dict[str, Any]] = Field(default_factory=list, max_length=PUBLIC_MAX_PNG_RIDES)
+def _message_page(title: str, text: str, *links: tuple[str, str], status_code: int) -> HTMLResponse:
+    """Small HTML page. Every value is escaped here, so callers can pass outside text safely."""
+    link_html = "".join(
+        f'<p><a href="{escape(href)}">{escape(label)}</a></p>' for href, label in links
+    )
+    return HTMLResponse(
+        f'<!doctype html><html lang="en"><meta charset="utf-8"><title>{escape(title)}</title>'
+        f"<h1>{escape(title)}</h1><p>{escape(text)}</p>{link_html}</html>",
+        status_code=status_code,
+    )
 
 
 def _parse_optional_date(raw: str | None) -> dt.date | None:
@@ -91,7 +131,9 @@ def _parse_optional_date(raw: str | None) -> dt.date | None:
     try:
         return dt.date.fromisoformat(raw.strip())
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=f"Invalid date '{raw}'. Use YYYY-MM-DD.") from exc
+        raise HTTPException(
+            status_code=400, detail=f"Invalid date '{raw}'. Use YYYY-MM-DD."
+        ) from exc
 
 
 def _rides_to_csv_bytes(rides: list[dict[str, Any]]) -> bytes:
@@ -136,14 +178,35 @@ def _rides_to_csv_bytes(rides: list[dict[str, Any]]) -> bytes:
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings or load_settings()
+    if cfg.myarc_email and not cfg.myarc_owner_emails and not cfg.allow_dev_auth:
+        logger.warning("MYARC_OWNER_EMAILS is not set, so nobody can start a myarc.ca sync.")
+    logging.getLogger("uvicorn.access").addFilter(_hide_widget_token)
     db = Database(cfg.db_path)
+    abandoned = db.mark_abandoned_runs_failed()
+    if abandoned:
+        logger.warning("Marked %d interrupted sync run(s) as error on startup.", abandoned)
     auth = AuthManager(cfg, db)
 
     app = FastAPI(
         title="Arc Transit Portal",
         description="Private Edmonton Arc Card & ETS GTFS trip reconstruction portal",
         version="1.0.0",
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
     )
+    upload_paths = ("/api/sync/upload", "/api/import/legacy")
+    app.add_middleware(
+        BodyLimitMiddleware,
+        default=MAX_OTHER_BODY_BYTES,
+        by_path=dict.fromkeys(upload_paths, MAX_UPLOAD_BYTES + FORM_OVERHEAD_BYTES),
+    )
+    app.add_middleware(SecurityHeadersMiddleware, is_https=cfg.is_https)
+
+    @app.exception_handler(InvalidEdit)
+    def refuse_edit(_request: Request, exc: InvalidEdit) -> JSONResponse:
+        return JSONResponse({"detail": str(exc)}, status_code=422)
+
     app.state.settings = cfg
     app.state.db = db
     app.state.auth = auth
@@ -157,19 +220,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def current_myarc_owner(request: Request) -> dict[str, Any]:
         return auth.require_myarc_owner(request)
 
-    def _resolve_widget_owner_user() -> dict[str, Any] | None:
-        candidate_emails: list[str] = []
-        candidate_emails.extend(sorted(cfg.myarc_owner_emails))
-        candidate_emails.extend(sorted(cfg.allowed_google_emails))
-        if cfg.allow_dev_auth and cfg.dev_auth_email:
-            candidate_emails.append(cfg.dev_auth_email)
-        for email in candidate_emails:
-            found = db.get_user_by_email(email)
-            if found:
-                return found
-        with db.connection() as conn:
-            row = conn.execute("SELECT * FROM users ORDER BY id ASC LIMIT 1").fetchone()
-            return dict(row) if row else None
+    def widget_owner() -> dict[str, Any] | None:
+        """The account that WIDGET_TOKEN opens: the owner's, never someone else's."""
+        if cfg.myarc_owner_emails:
+            emails = sorted(cfg.myarc_owner_emails)
+        elif cfg.allow_dev_auth:
+            emails = [cfg.dev_auth_email]
+        elif len(cfg.allowed_google_emails) == 1:
+            emails = list(cfg.allowed_google_emails)
+        else:
+            emails = []
+        accounts = map(db.get_user_by_email, emails)
+        return next((account for account in accounts if account), None)
 
     def current_widget_user(request: Request) -> dict[str, Any]:
         # 1. Accept signed-in session cookie if present
@@ -198,41 +260,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 detail="Invalid or missing widget token.",
             )
 
-        owner = _resolve_widget_owner_user()
+        owner = widget_owner()
         if not owner:
             raise HTTPException(
                 status_code=404,
-                detail="No portal user found yet. Sign in once to initialize your account.",
+                detail="The owner has no account yet. Set MYARC_OWNER_EMAILS and sign in once.",
             )
         return owner
-
-    # Simple per-IP sliding-window rate limiter for unauthenticated /api/public/* endpoints
-    public_rate_hits: dict[tuple[str, str], list[float]] = defaultdict(list)
-
-    def enforce_public_rate_limit(
-        request: Request,
-        *,
-        bucket: str = "default",
-        limit: int = PUBLIC_RATE_LIMIT_REQUESTS,
-    ) -> None:
-        client_ip = (
-            request.headers.get("x-forwarded-for", "").split(",")[0].strip()
-            or (request.client.host if request.client else "unknown")
-        )
-        now = time.monotonic()
-        cutoff = now - PUBLIC_RATE_LIMIT_WINDOW_SECONDS
-        key = (bucket, client_ip)
-        recent = [t for t in public_rate_hits[key] if t > cutoff]
-        if len(recent) >= limit:
-            public_rate_hits[key] = recent
-            raise HTTPException(
-                status_code=429,
-                detail="Too many requests. Please wait a minute and try again.",
-            )
-        recent.append(now)
-        public_rate_hits[key] = recent
-
-    # --- Health, Root & Public Zero-Login Converter ---
 
     @app.get("/health")
     def health() -> dict[str, str]:
@@ -242,11 +276,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def index() -> HTMLResponse:
         index_path = STATIC_DIR / "index.html"
         return HTMLResponse(index_path.read_text(encoding="utf-8"))
-
-    @app.get("/try", response_class=HTMLResponse)
-    def public_try() -> HTMLResponse:
-        try_path = STATIC_DIR / "try.html"
-        return HTMLResponse(try_path.read_text(encoding="utf-8"))
 
     @app.get("/widget", response_class=HTMLResponse)
     def widget_page() -> HTMLResponse:
@@ -288,63 +317,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             },
         )
 
-    @app.post("/api/public/parse")
-    async def api_public_parse(
-        request: Request,
-        file: UploadFile = File(...),
-        auto_pick_first: bool = Form(False),
-        infer_missing_taps: bool = Form(False),
-    ) -> dict[str, Any]:
-        """Stateless Arc CSV parser & ETS route matcher — no login, no DB writes."""
-        enforce_public_rate_limit(
-            request,
-            bucket="infer" if infer_missing_taps else "default",
-            limit=6 if infer_missing_taps else PUBLIC_RATE_LIMIT_REQUESTS,
-        )
-        content = await file.read(PUBLIC_MAX_UPLOAD_BYTES + 1)
-        if not content:
-            raise HTTPException(status_code=400, detail="Uploaded CSV file is empty.")
-        if len(content) > PUBLIC_MAX_UPLOAD_BYTES:
-            raise HTTPException(
-                status_code=413,
-                detail="CSV file is too large (maximum 5 MB).",
-            )
-        try:
-            patterns, _ = load_all_patterns(
-                cfg.gtfs_cache_dir, refresh=False, today=cfg.today_local()
-            )
-        except GTFSError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
-
-        gtfs_zip_path = (cfg.gtfs_cache_dir / "GTFS.zip") if infer_missing_taps else None
-        from starlette.concurrency import run_in_threadpool
-
-        return await run_in_threadpool(
-            parse_arc_csv_stateless,
-            content,
-            patterns,
-            source_name=file.filename or "uploaded_arc.csv",
-            auto_pick_first=auto_pick_first,
-            infer_missing_taps=infer_missing_taps,
-            gtfs_zip_path=gtfs_zip_path,
-        )
-
-    @app.post("/api/public/render-png")
-    def api_public_render_png(
-        request: Request,
-        body: PublicRenderPngRequest,
-    ) -> Response:
-        """Stateless Matplotlib-style PNG calendar renderer for the public /try tool."""
-        enforce_public_rate_limit(request)
-        payload = build_month_calendar_payload_from_rides(body.rides, body.year, body.month)
-        png_bytes = render_calendar_png(payload)
-        filename = f"{body.year:04d}_{body.month:02d}.png"
-        return Response(
-            content=png_bytes,
-            media_type="image/png",
-            headers={"Content-Disposition": f'inline; filename="{filename}"'},
-        )
-
     # --- Auth ---
 
     @app.get("/api/me")
@@ -364,7 +336,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ),
             "google_oauth_configured": cfg.google_oauth_configured,
             "dev_auth_enabled": cfg.allow_dev_auth,
-            "myarc_configured": bool(cfg.myarc_email and cfg.myarc_password) if can_fetch else False,
+            "myarc_configured": bool(cfg.myarc_email and cfg.myarc_password)
+            if can_fetch
+            else False,
             "can_fetch_myarc": can_fetch,
             "local_tz": cfg.local_tz_name,
         }
@@ -384,8 +358,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         error: str | None = None,
     ) -> Response:
         if error:
-            return HTMLResponse(
-                f"<h1>Sign-in cancelled</h1><p>Google returned: {error}</p><p><a href='/'>Back to portal</a></p>",
+            code_shown = error if _OAUTH_ERROR_CODE.fullmatch(error) else "unknown_error"
+            return _message_page(
+                "Sign-in cancelled",
+                f"Google returned: {code_shown}",
+                ("/", "Back to portal"),
                 status_code=400,
             )
         if not code or not state:
@@ -395,11 +372,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             user = await auth.complete_google_callback(request, code, state)
         except HTTPException as exc:
             if exc.status_code == 403:
-                return HTMLResponse(
-                    f"<h1>Access Restricted</h1><p>{exc.detail}</p>"
-                    f"<p>Want to convert your own Arc CSV without signing in? <a href='/try'>Use the public CSV converter</a>.</p>"
-                    f"<p><a href='/'>Back</a></p>",
-                    status_code=403,
+                return _message_page(
+                    "Access Restricted", str(exc.detail), ("/", "Back"), status_code=403
                 )
             raise
 
@@ -408,15 +382,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return resp
 
     @app.post("/auth/dev-login")
-    def auth_dev_login(response: Response) -> dict[str, Any]:
-        if not cfg.allow_dev_auth:
+    def auth_dev_login(request: Request, response: Response) -> dict[str, Any]:
+        # A forwarded request came through a proxy, so this server is exposed
+        # whatever BASE_URL says.
+        if not cfg.allow_dev_auth or "x-forwarded-for" in request.headers:
             raise HTTPException(status_code=403, detail="Dev auth is disabled.")
         user = db.upsert_user(cfg.dev_auth_email, display_name="Local Owner")
         auth.set_session_cookie(response, user)
         return {"ok": True, "email": user["email"]}
 
     @app.post("/auth/logout")
-    def auth_logout(response: Response) -> dict[str, bool]:
+    def auth_logout(request: Request, response: Response) -> dict[str, bool]:
+        user = auth.get_current_user(request)
+        if user:
+            auth.revoke_user_sessions(user["id"])
         auth.clear_session_cookie(response)
         return {"ok": True}
 
@@ -435,7 +414,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "default_fetch_from": default_from.isoformat(),
             "default_fetch_to": default_to.isoformat(),
             "can_fetch_myarc": can_fetch,
-            "myarc_configured": bool(cfg.myarc_email and cfg.myarc_password) if can_fetch else False,
+            "myarc_configured": bool(cfg.myarc_email and cfg.myarc_password)
+            if can_fetch
+            else False,
             "myarc_cooldown_until": cooldown.isoformat() if cooldown else None,
             "stats": db.get_summary_stats(user["id"]),
             "months": db.list_months(user["id"]),
@@ -475,17 +456,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"run": run}
 
+    # Upload endpoints are plain functions on purpose: FastAPI runs them in a worker thread, so a
+    # long import cannot freeze the server for everyone else.
     @app.post("/api/sync/upload")
-    async def api_sync_upload(
+    def api_sync_upload(
         file: UploadFile = File(...),
         refresh_gtfs: bool = Form(False),
         auto_pick_first: bool = Form(False),
         allow_time_shift: bool = Form(False),
         user: dict[str, Any] = Depends(current_user),
     ) -> dict[str, Any]:
-        content = await file.read()
-        if not content:
-            raise HTTPException(status_code=400, detail="Uploaded CSV file is empty.")
+        content = read_upload(file)
         run = ingest_arc_csv(
             db,
             cfg,
@@ -551,15 +532,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         updated = db.update_ride(
             user["id"],
             ride_id,
-            route=body.route.strip(),
-            direction=body.direction.strip(),
-            status="confirmed",
-            clear_candidates=True,
-            clear_review_reason=True,
-            mark_manual=True,
+            {"route": body.route, "direction": body.direction, "status": "confirmed"},
         )
         if not updated:
             raise HTTPException(status_code=404, detail="Ride not found.")
+        refresh_queue_analysis(db, user["id"])
         return {"ride": updated}
 
     @app.post("/api/rides/{ride_id}/apply-suggestion")
@@ -572,20 +549,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Ride not found.")
         sugg = ride.get("suggested_exit")
         if not sugg:
-            raise HTTPException(status_code=400, detail="No exit suggestion available for this ride.")
+            raise HTTPException(
+                status_code=400, detail="No exit suggestion available for this ride."
+            )
+        try:
+            start = dt.datetime.fromisoformat(ride["start_time"] or "")
+            end_time = (start + dt.timedelta(seconds=sugg["duration_seconds"])).isoformat()
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise InvalidEdit(
+                "This ride's start time is invalid; "
+                "fix the start time before applying a suggestion."
+            ) from exc
         updated = db.update_ride(
             user["id"],
             ride_id,
-            route=sugg["route"],
-            direction=sugg["direction"],
-            exit_stop=sugg["exit_stop"],
-            end_time=sugg["end_time"],
-            is_guessed=True,
-            status="confirmed",
-            clear_candidates=True,
-            clear_review_reason=True,
-            mark_manual=True,
+            {
+                "route": sugg["route"],
+                "direction": sugg["direction"],
+                "exit_stop": sugg["exit_stop"],
+                "end_time": end_time,
+                "is_guessed": True,
+                "status": "confirmed",
+            },
         )
+        refresh_queue_analysis(db, user["id"])
         return {"ride": updated}
 
     @app.patch("/api/rides/{ride_id}")
@@ -594,36 +581,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         body: RidePatchRequest,
         user: dict[str, Any] = Depends(current_user),
     ) -> dict[str, Any]:
-        valid_statuses = {None, "confirmed", "needs_disambiguation", "needs_review", "incomplete", "deleted"}
-        if body.status not in valid_statuses:
-            raise HTTPException(status_code=400, detail=f"Invalid status '{body.status}'.")
-
-        for field_name, val in (("start_time", body.start_time), ("end_time", body.end_time)):
-            if val:
-                try:
-                    dt.datetime.fromisoformat(val)
-                except ValueError as exc:
-                    raise HTTPException(
-                        status_code=400, detail=f"Invalid {field_name}: '{val}'"
-                    ) from exc
-
-        updated = db.update_ride(
-            user["id"],
-            ride_id,
-            route=body.route.strip() if body.route is not None else None,
-            direction=body.direction.strip() if body.direction is not None else None,
-            entry_stop=body.entry_stop.strip() if body.entry_stop is not None else None,
-            exit_stop=body.exit_stop.strip() if body.exit_stop is not None else None,
-            start_time=body.start_time,
-            end_time=body.end_time,
-            note=body.note,
-            status=body.status or "confirmed",
-            clear_candidates=(body.status in {None, "confirmed"}),
-            clear_review_reason=(body.status in {None, "confirmed"}),
-            mark_manual=True,
-        )
+        changes = body.model_dump(exclude_unset=True)
+        if changes.get("status", "") is None:
+            del changes["status"]
+        updated = db.update_ride(user["id"], ride_id, changes)
         if not updated:
             raise HTTPException(status_code=404, detail="Ride not found.")
+        refresh_queue_analysis(db, user["id"])
         return {"ride": updated}
 
     @app.delete("/api/rides/{ride_id}")
@@ -635,6 +599,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         updated = db.soft_delete_ride(user["id"], ride_id, note=note)
         if not updated:
             raise HTTPException(status_code=404, detail="Ride not found.")
+        refresh_queue_analysis(db, user["id"])
         return {"ride": updated}
 
     @app.post("/api/rides/{ride_id}/restore")
@@ -642,17 +607,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ride_id: int,
         user: dict[str, Any] = Depends(current_user),
     ) -> dict[str, Any]:
-        ride = db.get_ride(user["id"], ride_id)
-        if not ride:
+        restored = db.restore_ride(user["id"], ride_id)
+        if not restored:
             raise HTTPException(status_code=404, detail="Ride not found.")
-        restored_status = "confirmed" if ride.get("route") else "needs_review"
-        updated = db.update_ride(
-            user["id"],
-            ride_id,
-            status=restored_status,
-            mark_manual=True,
-        )
-        return {"ride": updated}
+        refresh_queue_analysis(db, user["id"])
+        return {"ride": restored}
 
     # --- Calendar & Exports ---
 
@@ -731,14 +690,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # --- Legacy Importer ---
 
     @app.post("/api/import/legacy")
-    async def api_import_legacy(
+    def api_import_legacy(
         file: UploadFile = File(...),
         kind: str = Form("auto"),
         user: dict[str, Any] = Depends(current_user),
     ) -> dict[str, Any]:
-        content = await file.read()
-        if not content:
-            raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+        content = read_upload(file)
         fname = (file.filename or "").lower()
 
         run_id = db.create_sync_run(
@@ -753,12 +710,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 stats = import_corrections_csv(db, user["id"], content)
             else:
                 stats = import_legacy_month_csv(db, user["id"], content)
+            refresh_queue_analysis(db, user["id"])
 
             summary = (
                 f"Legacy import ({file.filename}): {stats.imported} imported, "
                 f"{stats.skipped_duplicates} duplicates skipped, "
                 f"{stats.flagged_incomplete} incomplete, {stats.flagged_review} need review"
-                + (f", {stats.corrections_applied} corrections applied" if stats.corrections_applied else "")
+                + (
+                    f", {stats.corrections_applied} corrections applied"
+                    if stats.corrections_applied
+                    else ""
+                )
+                + "".join(f"\nSkipped: {error}" for error in stats.errors)
             )
             run = db.finish_sync_run(
                 run_id,
@@ -776,6 +739,3 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=f"Legacy import failed: {exc}") from exc
 
     return app
-
-
-app = create_app()

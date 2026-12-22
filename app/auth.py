@@ -1,4 +1,4 @@
-"""Google OAuth2 (OIDC + PKCE) authentication with strict email allowlist and signed session cookies."""
+"""Google OAuth2 (OIDC + PKCE) auth with strict email allowlist and signed session cookies."""
 
 from __future__ import annotations
 
@@ -42,12 +42,18 @@ class AuthManager:
             return False
         return norm in self.settings.allowed_google_emails
 
+    def _is_dev_user(self, email: str) -> bool:
+        return self.settings.allow_dev_auth and email == self.settings.dev_auth_email
+
     def build_google_login_redirect(self, response: Response) -> str:
         """Creates PKCE verifier + signed state cookie and returns Google OAuth authorize URL."""
         if not self.settings.google_oauth_configured:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Google OAuth is not configured on this server (missing GOOGLE_CLIENT_ID/SECRET).",
+                detail=(
+                    "Google OAuth is not configured on this server "
+                    "(missing GOOGLE_CLIENT_ID/SECRET)."
+                ),
             )
 
         state = secrets.token_urlsafe(24)
@@ -55,9 +61,7 @@ class AuthManager:
         digest = hashlib.sha256(code_verifier.encode("ascii")).digest()
         code_challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
 
-        packed_state = self.state_signer.dumps(
-            {"state": state, "verifier": code_verifier}
-        )
+        packed_state = self.state_signer.dumps({"state": state, "verifier": code_verifier})
         response.set_cookie(
             key=OAUTH_STATE_COOKIE,
             value=packed_state,
@@ -86,12 +90,16 @@ class AuthManager:
         """Verifies state cookie, exchanges code with Google, enforces allowlist, upserts user."""
         raw_state_cookie = request.cookies.get(OAUTH_STATE_COOKIE)
         if not raw_state_cookie:
-            raise HTTPException(status_code=400, detail="Missing OAuth state cookie. Please try signing in again.")
+            raise HTTPException(
+                status_code=400, detail="Missing OAuth state cookie. Please try signing in again."
+            )
 
         try:
             saved = self.state_signer.loads(raw_state_cookie, max_age=OAUTH_STATE_MAX_AGE_SECONDS)
         except (BadSignature, SignatureExpired) as exc:
-            raise HTTPException(status_code=400, detail="Expired or invalid OAuth state. Please retry.") from exc
+            raise HTTPException(
+                status_code=400, detail="Expired or invalid OAuth state. Please retry."
+            ) from exc
 
         if not secrets.compare_digest(saved.get("state", ""), state):
             raise HTTPException(status_code=400, detail="OAuth state mismatch.")
@@ -112,7 +120,9 @@ class AuthManager:
                 raise HTTPException(status_code=401, detail="Google token exchange failed.")
             access_token = token_resp.json().get("access_token")
             if not access_token:
-                raise HTTPException(status_code=401, detail="Google did not return an access token.")
+                raise HTTPException(
+                    status_code=401, detail="Google did not return an access token."
+                )
 
             info_resp = await client.get(
                 GOOGLE_USERINFO_URL,
@@ -139,8 +149,19 @@ class AuthManager:
             display_name=profile.get("name") or "",
         )
 
+    def _session_version_key(self, user_id: int) -> str:
+        return f"session_version:{user_id}"
+
+    def _session_version(self, user_id: int) -> str:
+        return self.db.get_kv(self._session_version_key(user_id)) or ""
+
+    def revoke_user_sessions(self, user_id: int) -> None:
+        """Rotates the user's session version so existing cookies stop working on every device."""
+        self.db.set_kv(self._session_version_key(user_id), secrets.token_urlsafe(16))
+
     def set_session_cookie(self, response: Response, user: dict[str, Any]) -> None:
-        token = self.session_signer.dumps({"uid": user["id"], "email": user["email"]})
+        sv = self._session_version(user["id"])
+        token = self.session_signer.dumps({"uid": user["id"], "email": user["email"], "sv": sv})
         response.set_cookie(
             key=SESSION_COOKIE,
             value=token,
@@ -172,7 +193,13 @@ class AuthManager:
         if not user:
             return None
         # Re-verify allowlist on every request so revoking an email takes effect immediately
-        if not self.settings.allow_dev_auth and not self.is_email_allowed(user["email"]):
+        if not (self.is_email_allowed(user["email"]) or self._is_dev_user(user["email"])):
+            return None
+        expected_sv = self._session_version(user["id"])
+        cookie_sv = payload.get("sv")
+        if cookie_sv is None:
+            cookie_sv = ""
+        if not isinstance(cookie_sv, str) or not secrets.compare_digest(cookie_sv, expected_sv):
             return None
         return user
 
@@ -194,16 +221,17 @@ class AuthManager:
             return False
         if self.settings.myarc_owner_emails:
             return email in self.settings.myarc_owner_emails
-        # Backwards-compatible default when MYARC_OWNER_EMAILS is unset: allow listed emails
-        if self.settings.allow_dev_auth and email == self.settings.dev_auth_email:
-            return True
-        return email in self.settings.allowed_google_emails
+        # No owner configured: nobody may use the stored myarc.ca login, except the local dev user.
+        return self._is_dev_user(email)
 
     def require_myarc_owner(self, request: Request) -> dict[str, Any]:
         user = self.require_user(request)
         if not self.is_myarc_owner(user):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="Server-side myarc.ca sync is restricted to the portal owner. Please upload your Arc CSV instead.",
+                detail=(
+                    "Server-side myarc.ca sync is restricted to the portal owner. "
+                    "Please upload your Arc CSV instead."
+                ),
             )
         return user

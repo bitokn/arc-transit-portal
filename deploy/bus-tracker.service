@@ -1,5 +1,5 @@
 [Unit]
-Description=Arc Transit Portal (bus-tracking-app-silver-guacamole)
+Description=Arc Transit Portal
 After=network-online.target
 Wants=network-online.target
 
@@ -10,7 +10,7 @@ Group=busbot
 WorkingDirectory=/opt/bus-tracker
 Environment=TZ=America/Edmonton
 EnvironmentFile=/opt/bus-tracker/.env
-ExecStart=/opt/bus-tracker/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8080 --workers 1 --proxy-headers --forwarded-allow-ips=127.0.0.1
+ExecStart=/opt/bus-tracker/current/.venv/bin/uvicorn --app-dir /opt/bus-tracker/current --factory app.main:create_app --host 127.0.0.1 --port 8080 --workers 1 --proxy-headers --forwarded-allow-ips=127.0.0.1
 Restart=always
 RestartSec=5
 MemoryMax=380M

@@ -1,0 +1,65 @@
+{
+  "feed_version": "sample-fixture-2025",
+  "feed_start_date": "20251001",
+  "feed_end_date": "20251231",
+  "trips": [
+    {
+      "route": "4",
+      "dir": "Lewis Farms Via Wem",
+      "stops": [
+        "Capilano Transit Centre Bay B",
+        "107 Street & 82 Avenue",
+        "University Transit Centre Bay D"
+      ]
+    },
+    {
+      "route": "4",
+      "dir": "Capilano",
+      "stops": [
+        "University Transit Centre Bay B",
+        "107 Street & 82 Avenue",
+        "Capilano Transit Centre Bay A"
+      ]
+    },
+    {
+      "route": "5",
+      "dir": "Coliseum",
+      "stops": [
+        "Westmount Transit Centre",
+        "109 Street & Jasper Avenue"
+      ]
+    },
+    {
+      "route": "5",
+      "dir": "Westmount",
+      "stops": [
+        "109 Street & Jasper Avenue",
+        "Westmount Transit Centre"
+      ]
+    },
+    {
+      "route": "8",
+      "dir": "Abbottsfield",
+      "stops": [
+        "University Transit Centre Bay C",
+        "107 Street & 82 Avenue"
+      ]
+    },
+    {
+      "route": "55",
+      "dir": "West Edm Mall",
+      "stops": [
+        "Southgate Transit Centre Bay D",
+        "West Edmonton Mall Transit Centre Bay A"
+      ]
+    },
+    {
+      "route": "55",
+      "dir": "Meadows",
+      "stops": [
+        "West Edmonton Mall Transit Centre Bay A",
+        "Southgate Transit Centre Bay D"
+      ]
+    }
+  ]
+}

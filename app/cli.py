@@ -21,11 +21,13 @@ from app.sync_service import run_arc_fetch_sync
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m app.cli",
-        description="CLI helpers for bus-tracking-app-silver-guacamole",
+        description="CLI helpers for arc-transit-portal",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_imp = sub.add_parser("import-legacy", help="Import legacy JSON bundle, month CSV, or corrections.csv")
+    p_imp = sub.add_parser(
+        "import-legacy", help="Import legacy JSON bundle, month CSV, or corrections.csv"
+    )
     p_imp.add_argument("file", type=Path, help="Path to legacy JSON or CSV file")
     p_imp.add_argument("--email", required=True, help="Owner Google email for the DB user")
     p_imp.add_argument(
@@ -50,8 +52,20 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     settings = load_settings()
+    norm_email = args.email.strip().lower()
+    allowed = set(settings.allowed_google_emails)
+    if settings.allow_dev_auth and settings.dev_auth_email:
+        allowed.add(settings.dev_auth_email)
+    if not norm_email or norm_email not in allowed:
+        print(
+            f"Error: '{args.email}' is not in ALLOWED_GOOGLE_EMAILS. "
+            "Check for a typo or add the address to ALLOWED_GOOGLE_EMAILS in .env.",
+            file=sys.stderr,
+        )
+        return 1
+
     db = Database(settings.db_path)
-    user = db.upsert_user(args.email)
+    user = db.upsert_user(norm_email)
 
     if args.command == "import-legacy":
         raw = args.file.read_bytes()
@@ -67,7 +81,9 @@ def main(argv: list[str] | None = None) -> int:
             f"({stats.skipped_duplicates} skipped, {stats.flagged_incomplete} incomplete, "
             f"{stats.flagged_review} review, {stats.corrections_applied} corrections)."
         )
-        return 0
+        for error in stats.errors:
+            print(f"Skipped: {error}")
+        return 1 if stats.errors else 0
 
     if args.command == "render-png":
         payload = build_month_calendar_payload(db, user["id"], args.year, args.month)

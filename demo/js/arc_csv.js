@@ -152,13 +152,13 @@ export function parseArcDateTime(dateStr, timeStr) {
 }
 
 /**
- * Parses raw Arc CSV text into RawTap objects (preserving row order; normalizes to newest-first if needed).
+ * Parses raw Arc CSV text into RawTap objects, newest first as Arc writes them.
+ * Throws if a tap's date cannot be read. Leaving that tap out would pair the taps around it wrongly.
+ * A tap without any date or time is skipped.
  */
 export function parseArcCsvText(csvText) {
   const rows = parseCsvRows(csvText);
-  if (rows.length === 0) return [];
-
-  const header = rows[0].map((h) => h.trim());
+  const header = (rows[0] ?? []).map((h) => h.trim());
   const idxOf = (col) => header.findIndex((h) => h.toLowerCase() === col.toLowerCase());
 
   const iDate = idxOf("Date");
@@ -168,9 +168,9 @@ export function parseArcCsvText(csvText) {
   const iAgency = idxOf("Agency");
   const iService = idxOf("Service Type");
 
-  if (iDate === -1 || iTime === -1 || iDesc === -1) {
+  if ([iDate, iTime, iDesc, iLoc].includes(-1)) {
     throw new Error(
-      "Unrecognized CSV header. Expected an Edmonton Arc transaction export with Date, Time, Description, and Location columns."
+      "This is not an Arc transaction export: it needs the columns Date, Time, Description and Location."
     );
   }
 
@@ -197,10 +197,15 @@ export function parseArcCsvText(csvText) {
     if (!dateStr || !timeStr) continue;
 
     const dt = parseArcDateTime(dateStr, timeStr);
-    if (!dt) continue;
+    if (!dt) {
+      throw new Error(
+        `Line ${r + 1}: cannot read the date "${dateStr} ${timeStr}". Import the file as myarc.ca ` +
+          "gave it: saving it from a spreadsheet can change the dates."
+      );
+    }
 
     const serviceType = iService !== -1 ? (row[iService] || "").trim() : "";
-    const location = iLoc !== -1 ? (row[iLoc] || "").trim() : "";
+    const location = (row[iLoc] || "").trim();
     const agency = iAgency !== -1 ? (row[iAgency] || "").trim() : "";
 
     taps.push({

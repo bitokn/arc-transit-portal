@@ -90,9 +90,9 @@ def test_legacy_bundle_json_and_corrections_import(tmp_path: Path):
 
     # Apply legacy corrections.csv (delete the incomplete phantom ride)
     corr_csv = (
-        "match_entry_stop,match_start_time,route,direction,entry_stop,exit_stop,start_time,end_time,note\n"
-        "114 Street & 89 Avenue,2030-01-16T12:54:00,DELETE,,,,,,Tapped wrong bus\n"
-    ).encode("utf-8")
+        b"match_entry_stop,match_start_time,route,direction,entry_stop,exit_stop,start_time,end_time,note\n"
+        b"114 Street & 89 Avenue,2030-01-16T12:54:00,DELETE,,,,,,Tapped wrong bus\n"
+    )
     cs = import_corrections_csv(db, user["id"], corr_csv)
     assert cs.corrections_applied == 1
 
@@ -121,10 +121,12 @@ def test_original_per_month_colors_and_pillow_png_render(tmp_path: Path):
     assert cmap["5"]["Coliseum"] == DEFAULT_COLORS[2]
 
     csv_bytes = (
-        "Route,Direction,Entry Stop,Exit Stop,Start Time,End Time,Duration,Is Guessed\n"
-        "5,Coliseum,124 Street & 109A Avenue,107 Street & Jasper Avenue,2030-01-15T08:45:00,2030-01-15T08:58:00,0:13:00,False\n"
-        "Capital Line,Century Park,Corona Station,University Station,2030-01-15T09:04:00,2030-01-15T09:12:00,0:08:00,False\n"
-    ).encode("utf-8")
+        b"Route,Direction,Entry Stop,Exit Stop,Start Time,End Time,Duration,Is Guessed\n"
+        b"5,Coliseum,124 Street & 109A Avenue,107 Street & Jasper Avenue,"
+        b"2030-01-15T08:45:00,2030-01-15T08:58:00,0:13:00,False\n"
+        b"Capital Line,Century Park,Corona Station,University Station,"
+        b"2030-01-15T09:04:00,2030-01-15T09:12:00,0:08:00,False\n"
+    )
     import_legacy_month_csv(db, user["id"], csv_bytes)
 
     payload = build_month_calendar_payload(db, user["id"], 2030, 1)

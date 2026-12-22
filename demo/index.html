@@ -5,9 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Arc Transit Portal — Edmonton ETS Trip Reconstructor &amp; Commute Calendar</title>
   <meta name="description" content="Reconstruct Edmonton Arc Card CSV tap history into ETS bus and LRT routes, resolve shared corridors and missing tap-offs, and export monthly commute calendars — 100% locally in your browser." />
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; connect-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; base-uri 'none'; form-action 'none'" />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Crect width='36' height='36' rx='8' fill='%23003DA5'/%3E%3Ctext x='18' y='23' text-anchor='middle' font-family='system-ui,sans-serif' font-weight='700' font-size='12' fill='%23FFFFFF'%3EETS%3C/text%3E%3C/svg%3E" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
@@ -58,6 +56,9 @@
             <div class="hero-cta-row">
               <button id="try-sample-btn" type="button" class="btn btn-primary btn-lg">
                 Try with Sample Data
+              </button>
+              <button id="hero-restore-btn" type="button" class="btn btn-secondary btn-lg">
+                Restore Backup
               </button>
               <span class="hero-helper-link">
                 Have an Arc Card? Export CSVs from <a href="https://www.myarc.ca/customer-login/" target="_blank" rel="noopener">myarc.ca</a>
@@ -128,6 +129,12 @@
             <button id="toggle-import-opts-btn" type="button" class="btn btn-ghost btn-sm" aria-expanded="false">
               Import Options
             </button>
+            <button id="backup-btn" type="button" class="btn btn-secondary btn-sm">
+              Back up
+            </button>
+            <button id="restore-btn" type="button" class="btn btn-secondary btn-sm">
+              Restore
+            </button>
             <button id="reload-sample-btn" type="button" class="btn btn-secondary btn-sm">
               Load Sample Data
             </button>
@@ -156,7 +163,10 @@
         </div>
 
         <input id="file-input" type="file" accept=".csv,text/csv" multiple class="sr-only" />
+        <input id="restore-file-input" type="file" accept=".json,application/json" class="sr-only" />
 
+        <div id="timetable-warning-banner" class="notice notice-warn hidden" role="status"></div>
+        <div id="save-warning-banner" class="notice notice-warn hidden" role="alert"></div>
         <div id="shift-warning-banner" class="notice notice-warn hidden" role="alert"></div>
 
         <div id="parse-output-box" class="run-output hidden">
@@ -297,12 +307,12 @@
           <input id="edit-exit-stop" type="text" placeholder="Leave blank if missing tap-off" />
         </label>
         <label class="field">
-          <span>Start Time (ISO local)</span>
-          <input id="edit-start-time" type="text" required />
+          <span>Start Time</span>
+          <input id="edit-start-time" type="datetime-local" step="1" required />
         </label>
         <label class="field">
-          <span>End Time (ISO local)</span>
-          <input id="edit-end-time" type="text" placeholder="YYYY-MM-DDTHH:MM:SS" />
+          <span>End Time</span>
+          <input id="edit-end-time" type="datetime-local" step="1" />
         </label>
         <label class="field field-full">
           <span>Correction Note (optional)</span>

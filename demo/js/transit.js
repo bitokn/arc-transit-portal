@@ -6,7 +6,7 @@
 export const BAD_STOP_NAMES = new Set(["", "unknown", "rsfs default location"]);
 const BAY_RE = /\s+Bay\s+(\w+)$/i;
 
-// Co-located Edmonton Transit Centres <-> LRT Stations (from app/infer.py)
+// Co-located Edmonton Transit Centres <-> LRT Stations
 export const TC_TO_LRT_STATION = {
   "southgate transit centre": "southgate station",
   "century park transit centre": "century park station",
@@ -52,12 +52,20 @@ export function isSuspiciousStop(name) {
   return BAD_STOP_NAMES.has(normalizeStopName(name));
 }
 
+export const LRT_STOP_ALIASES = {
+  "buffalo crossing station": "government station",
+  "nait - blatchford market station": "nait blatchford market station",
+  "churchill stop": "churchill station",
+};
+
 export class RoutePattern {
   constructor(route, direction, stops, isLrt = false) {
     this.route = route;
     this.direction = direction;
     this.stops = Array.from(stops);
     this.normalizedStops = this.stops.map((s) => normalizeStopName(s));
+    // Lets connects() rule out almost every pattern without walking its stops.
+    this.stopSet = new Set(this.normalizedStops);
     this.isLrt = Boolean(isLrt);
   }
 
@@ -71,9 +79,20 @@ export class RoutePattern {
    * 2. Checks every occurrence of entryStop (properly handling loop routes).
    */
   matches(entryStop, exitStop) {
-    const normEntry = normalizeStopName(entryStop);
-    const normExit = normalizeStopName(exitStop);
+    return this.connects(normalizeStopName(entryStop), normalizeStopName(exitStop));
+  }
+
+  /** Same as matches(), for names that are already normalized. */
+  connects(normEntry, normExit) {
+    if (this.isLrt) {
+      normEntry = LRT_STOP_ALIASES[normEntry] ?? normEntry;
+      normExit = LRT_STOP_ALIASES[normExit] ?? normExit;
+    }
     if (!normEntry || !normExit || normEntry === normExit) {
+      return false;
+    }
+
+    if (!this.stopSet.has(normEntry) || !this.stopSet.has(normExit)) {
       return false;
     }
 
@@ -88,17 +107,23 @@ export class RoutePattern {
   }
 
   canonicalStopName(stop) {
-    const norm = normalizeStopName(stop);
+    let norm = normalizeStopName(stop);
+    if (this.isLrt) norm = LRT_STOP_ALIASES[norm] ?? norm;
     const idx = this.normalizedStops.indexOf(norm);
     return idx !== -1 ? this.stops[idx] : stop;
   }
 }
 
+/**
+ * Edmonton LRT lines with all passenger stations verified against ETS GTFS 261126_1307.
+ * Matches app/transit.py:build_lrt_patterns() exactly.
+ */
 export function buildLrtPatterns() {
   const capitalStops = [
     "Century Park Station",
     "Southgate Station",
     "South Campus Ft Edmonton Station",
+    "McKernan Belgravia Station",
     "Health Sciences Jubilee Station",
     "University Station",
     "Government Station",
@@ -107,6 +132,7 @@ export function buildLrtPatterns() {
     "Central Station",
     "Churchill Station",
     "Stadium Station",
+    "Coliseum Station",
     "Belvedere Station",
     "Clareview Station",
   ];
@@ -126,10 +152,14 @@ export function buildLrtPatterns() {
     "102 Street Stop",
     "Churchill Station",
     "Quarters Stop",
+    "Muttart Stop",
     "Strathearn Stop",
     "Holyrood Stop",
     "Bonnie Doon Stop",
+    "Avonmore Stop",
     "Davies Station",
+    "Millbourne Woodvale Stop",
+    "Grey Nuns Stop",
     "Mill Woods Stop",
   ];
 
@@ -152,44 +182,101 @@ export function buildPatternsFromBundle(bundleData) {
   return patterns;
 }
 
+/** Converts GTFS YYYYMMDD date string to YYYY-MM-DD, or null if absent/invalid. */
+export function formatFeedDate(raw) {
+  const s = String(raw || "").trim();
+  if (!/^\d{8}$/.test(s)) return null;
+  return `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}`;
+}
+
+/**
+ * Checks whether the bundled ETS GTFS timetable has ended relative to todayIso (YYYY-MM-DD).
+ * Returns metadata plus a user-facing warning message when expired.
+ */
+export function checkTimetableStatus(bundleData, todayIso = null) {
+  const startDate = formatFeedDate(bundleData?.feed_start_date);
+  const endDate = formatFeedDate(bundleData?.feed_end_date);
+  const feedVersion = bundleData?.feed_version || "cached";
+  let today = todayIso;
+  if (!today) {
+    const now = new Date();
+    const y = now.getFullYear();
+    const m = String(now.getMonth() + 1).padStart(2, "0");
+    const d = String(now.getDate()).padStart(2, "0");
+    today = `${y}-${m}-${d}`;
+  }
+  const isExpired = Boolean(endDate && today > endDate);
+  const warningText = isExpired
+    ? `The bundled ETS timetable (valid through ${endDate}) has ended. Recent route changes may not match until the timetable is refreshed.`
+    : "";
+  return { feedVersion, startDate, endDate, isExpired, warningText };
+}
+
+/**
+ * Counts active bus rides whose date falls outside the bundled timetable's [startDate, endDate]
+ * window and returns a plain-language notice when any do.
+ */
+export function summarizeTimetableCoverage(rides, timetableStatus) {
+  const startDate = timetableStatus?.startDate || null;
+  const endDate = timetableStatus?.endDate || null;
+  if (!startDate && !endDate) {
+    return { outOfRangeCount: 0, warningText: "" };
+  }
+  let outOfRangeCount = 0;
+  for (const r of rides || []) {
+    if (!r || r.status === "deleted") continue;
+    if (r.service_type === "ETS LRT") continue;
+    const day = String(r.start_time || "").slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) continue;
+    if ((startDate && day < startDate) || (endDate && day > endDate)) {
+      outOfRangeCount++;
+    }
+  }
+  if (outOfRangeCount === 0) {
+    return { outOfRangeCount: 0, warningText: "" };
+  }
+  const span =
+    startDate && endDate
+      ? `${startDate} to ${endDate}`
+      : startDate
+        ? `from ${startDate}`
+        : `through ${endDate}`;
+  const noun = outOfRangeCount === 1 ? "bus ride falls" : "bus rides fall";
+  return {
+    outOfRangeCount,
+    warningText:
+      `${outOfRangeCount} ${noun} outside the bundled ETS timetable (${span}); ` +
+      "older or newer schedules may differ from today's routes.",
+  };
+}
+
 /**
  * Returns deduplicated [route, direction] candidates matching entry -> exit.
- * When isLrt is known from Arc's Service Type (ETS LRT vs ETS Local), restricts
- * search to that mode first, falling back to all modes only if nothing matches.
+ * When isLrt is known from Arc's Service Type (ETS LRT vs ETS Local), only that mode can match:
+ * a bus route that happens to link two stations is not what an LRT rider took.
  */
 export function findMatchingRoutes(entryStop, exitStop, patterns, { isLrt = null } = {}) {
   if (isSuspiciousStop(entryStop) || isSuspiciousStop(exitStop)) {
     return [];
   }
-  if (normalizeStopName(entryStop) === normalizeStopName(exitStop)) {
+  // Normalize once per ride, not once per pattern: there are over 500 patterns.
+  const normEntry = normalizeStopName(entryStop);
+  const normExit = normalizeStopName(exitStop);
+  if (normEntry === normExit) {
     return [];
   }
 
-  const search = (subset) => {
-    const seen = new Set();
-    const matches = [];
-    for (const pattern of subset) {
-      const key = `${pattern.route}\0${pattern.direction}`;
-      if (seen.has(key)) continue;
-      if (pattern.matches(entryStop, exitStop)) {
-        seen.add(key);
-        matches.push([pattern.route, pattern.direction]);
-      }
+  const seen = new Set();
+  const matches = [];
+  for (const pattern of patterns) {
+    if (isLrt !== null && pattern.isLrt !== isLrt) continue;
+    const key = `${pattern.route}\0${pattern.direction}`;
+    if (!seen.has(key) && pattern.connects(normEntry, normExit)) {
+      seen.add(key);
+      matches.push([pattern.route, pattern.direction]);
     }
-    return matches;
-  };
-
-  if (isLrt !== null && isLrt !== undefined) {
-    const preferred = patterns.filter((p) => p.isLrt === Boolean(isLrt));
-    const modeMatches = search(preferred);
-    if (modeMatches.length > 0) {
-      return modeMatches;
-    }
-    const other = patterns.filter((p) => p.isLrt !== Boolean(isLrt));
-    return search(other);
   }
-
-  return search(patterns);
+  return matches;
 }
 
 /**
@@ -211,7 +298,7 @@ export function inferMissingTapFromPatterns(
   const busPatterns = patterns.filter((p) => !p.isLrt);
   const normEntry = normalizeStopName(entryTap.location);
 
-  // 1. LRT transfer inference (exact port of app/infer.py:_infer_lrt_missing)
+  // 1. LRT transfer inference
   if (entryTap.isLrt) {
     const xferTap =
       missingTap && missingTap.location && !isSuspiciousStop(missingTap.location)

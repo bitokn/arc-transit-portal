@@ -4,7 +4,7 @@
  */
 
 import { HistoricalAnalyzer } from "./analyzer.js";
-import { pairTaps, parseArcCsvText, parseIsoLocal } from "./arc_csv.js";
+import { addSecondsToIsoLocal, pairTaps, parseArcCsvText, parseIsoLocal } from "./arc_csv.js";
 import {
   findMatchingRoutes,
   inferMissingTapFromPatterns,
@@ -14,6 +14,8 @@ import {
 
 export const MAX_NORMAL_RIDE_SECONDS = 3 * 3600;
 export const STORAGE_KEY = "arc_transit_portal_demo_v1";
+const STORAGE_VERSION = 1;
+const UNREADABLE_PREFIX = `${STORAGE_KEY}_unreadable_`;
 
 export function makeRawTapKey(rawEntryStop, rawEntryTime, rawExitStop, rawExitTime) {
   const entryNorm = normalizeStopName(rawEntryStop);
@@ -56,7 +58,9 @@ export function formatRideLine(ride) {
 
 /**
  * Detects myarc.ca's ±1 hour timezone export bug before writing shifted duplicates.
- * Returns +60 or -60 (minutes) if >= 2 incoming rides match existing rides shifted by ±60m and 0 exact matches.
+ * Returns +60 or -60 (minutes) if a saved ride comes back exactly an hour off and none comes back at
+ * its own time. Exports cover whole days, so when you really make the same trip again an hour later,
+ * the first one is in the export too.
  */
 export function detectTimeShift(paired, existingRides) {
   if (!paired.length || !existingRides.length) return null;
@@ -82,7 +86,8 @@ export function detectTimeShift(paired, existingRides) {
     const ex = p.exit ? normalizeStopName(p.exit.location) : "";
     const tSec = p.entry.epochSec;
     for (const e of existingIndex) {
-      if (en === e.en && ex === e.ex) {
+      // Without an exit you were still riding, so compare only where you got on.
+      if (en === e.en && (ex === e.ex || !ex || !e.ex)) {
         const deltaMin = Math.round((tSec - e.epochSec) / 60);
         if (deltaMin === 0) exactHits++;
         else if (deltaMin === 60) shiftPlus60++;
@@ -91,9 +96,8 @@ export function detectTimeShift(paired, existingRides) {
     }
   }
 
-  if (exactHits === 0 && shiftPlus60 >= 2) return 60;
-  if (exactHits === 0 && shiftMinus60 >= 2) return -60;
-  return null;
+  if (exactHits || !(shiftPlus60 || shiftMinus60)) return null;
+  return shiftPlus60 >= shiftMinus60 ? 60 : -60;
 }
 
 export function classifyPairedTap(
@@ -201,6 +205,120 @@ export function classifyPairedTap(
   return base;
 }
 
+/* --- Rules for changing a stored ride. Same rules as app/ride_rules.py; see conformance/. --- */
+
+/** Null if the ride has no end, or a time that an older version should not have saved. */
+function secondsBetween(startIso, endIso) {
+  const [start, end] = [parseIsoLocal(startIso), parseIsoLocal(endIso)];
+  return start && end ? end.epochSec - start.epochSec : null;
+}
+
+/** The status a ride has when nobody has just confirmed or deleted it. */
+function statusFromData(ride) {
+  if (ride.review_reason === "multiple_routes") return "needs_disambiguation";
+  const noExitTap = ["missing_exit_tap", "missing_tap_fare"].includes(ride.review_reason);
+  if (!ride.exit_stop && (noExitTap || !ride.route)) return "incomplete";
+  return ride.route ? "confirmed" : "needs_review";
+}
+
+const LOCAL_TIME = /^\d{4}-\d\d-\d\d[T ]([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/;
+
+/** Rides are in Edmonton time without an offset. One time with an offset breaks comparisons. */
+function localTime(field, text) {
+  const parsed = LOCAL_TIME.test(text) ? parseIsoLocal(text) : null;
+  if (!parsed) throw new Error(`The ${field.replace("_", " ")} must look like 2030-01-15T08:45.`);
+  return parsed.iso;
+}
+
+/**
+ * The ride with a person's changes. Fields left out stay as they are; null or "" clears one.
+ * Giving a route confirms the ride unless another status is asked for. Without a route it cannot
+ * be confirmed: it stays in the review queue. Throws an Error written for the user.
+ */
+function edited(ride, changes) {
+  const result = { ...ride, is_manually_edited: true };
+  if (changes.route) result.status = "confirmed";
+  for (const [field, value] of Object.entries(changes)) {
+    if (field === "status" || field === "is_guessed") {
+      result[field] = value;
+      continue;
+    }
+    const text = String(value ?? "").trim();
+    result[field] = field === "note" ? text : text || null;
+  }
+
+  if (!result.entry_stop || !result.start_time) {
+    throw new Error("A ride needs an entry stop and a start time.");
+  }
+  for (const field of ["start_time", "end_time"]) {
+    if (result[field]) result[field] = localTime(field, result[field]);
+  }
+  result.duration_seconds = secondsBetween(result.start_time, result.end_time);
+  if (result.duration_seconds < 0) throw new Error("The end time is before the start time.");
+
+  const trip = ["route", "direction", "exit_stop", "end_time"];
+  if (!("is_guessed" in changes) && trip.some((field) => result[field] !== ride[field])) {
+    result.is_guessed = false; // no longer the suggestion, but what a person says
+  }
+
+  if (result.status === "confirmed") {
+    if (result.route) {
+      Object.assign(result, { review_reason: null, candidate_routes: [], suggested_exit: null });
+    } else {
+      result.status = statusFromData(result);
+    }
+  }
+  return result;
+}
+
+/**
+ * For two readings of one boarding: does the new one improve on the stored one?
+ * A reading with an exit beats one without. Of two exits the earlier is right: the later one was
+ * paired while a tap in between had not reached Arc yet.
+ */
+function knowsMore(fresh, stored) {
+  if (!fresh.raw_exit_time) return false;
+  return !stored.raw_exit_time || fresh.raw_exit_time < stored.raw_exit_time;
+}
+
+/**
+ * The stored ride after its exit tap became known. `fresh` is the same boarding, freshly matched.
+ * The tap fills blanks and replaces guesses. What a person entered stays, and so does a deletion.
+ */
+function withExitTap(stored, fresh) {
+  const ride = {
+    ...stored,
+    raw_exit_stop: fresh.raw_exit_stop,
+    raw_exit_time: fresh.raw_exit_time,
+    raw_tap_key: fresh.raw_tap_key,
+    is_guessed: false,
+    suggested_exit: null,
+  };
+  for (const [field, rawField] of [
+    ["exit_stop", "raw_exit_stop"],
+    ["end_time", "raw_exit_time"],
+  ]) {
+    if (stored.is_guessed || !stored[field] || stored[field] === stored[rawField]) {
+      ride[field] = fresh[field];
+    }
+  }
+  ride.duration_seconds = secondsBetween(ride.start_time, ride.end_time);
+
+  const possible = fresh.candidate_routes.some(
+    (c) => c.route === stored.route && c.direction === stored.direction
+  );
+  if (stored.route && stored.is_manually_edited && (possible || !stored.is_guessed)) {
+    Object.assign(ride, { status: "confirmed", review_reason: null, candidate_routes: [] });
+  } else {
+    for (const field of ["route", "direction", "status", "review_reason", "candidate_routes"]) {
+      ride[field] = fresh[field];
+    }
+  }
+
+  if (stored.status === "deleted") ride.status = "deleted";
+  return ride;
+}
+
 export function createLedger(initialRides = [], isSampleDataset = false) {
   const rides = Array.isArray(initialRides) ? initialRides : [];
   const nextId = rides.reduce((mx, r) => Math.max(mx, Number(r.id) || 0), 0) + 1;
@@ -208,6 +326,9 @@ export function createLedger(initialRides = [], isSampleDataset = false) {
     rides,
     nextId,
     isSampleDataset: Boolean(isSampleDataset),
+    revision: 0, // number of the last save this ledger is based on; see saveLedgerToStorage
+    saveError: null, // why the last save failed; see saveLedgerToStorage
+    setAside: false, // true when unreadable saved data was moved out of the way on load
   };
 }
 
@@ -220,10 +341,23 @@ export function refreshQueueAnalysis(ledger, patterns) {
   for (const r of ledger.rides) {
     if (r.is_manually_edited) continue;
     if (r.status === "incomplete") {
-      r.suggested_exit = analyzer.suggestExit(r.entry_stop, r.start_time);
-    } else if (r.status === "needs_disambiguation" && r.entry_stop && r.exit_stop && patterns?.length) {
-      const isLrt = r.service_type ? r.service_type === "ETS LRT" : null;
-      const rawCands = findMatchingRoutes(r.entry_stop, r.exit_stop, patterns, { isLrt });
+      if (r.suggested_exit?.source !== "transfer_inference") {
+        r.suggested_exit = analyzer.suggestExit(r.entry_stop, r.start_time);
+      }
+    } else if (r.status === "needs_disambiguation" && r.entry_stop && r.exit_stop) {
+      // Re-rank the choices saved when this ride was matched instead of re-matching against
+      // today's timetable (which may have dropped or changed older routes).
+      const storedCands = Array.isArray(r.candidate_routes)
+        ? r.candidate_routes.map((c) => [c.route, c.direction])
+        : [];
+      const rawCands =
+        storedCands.length > 1
+          ? storedCands
+          : patterns?.length
+            ? findMatchingRoutes(r.entry_stop, r.exit_stop, patterns, {
+                isLrt: r.service_type ? r.service_type === "ETS LRT" : null,
+              })
+            : [];
       if (rawCands.length > 1) {
         r.candidate_routes = analyzer.rankCandidates(
           r.entry_stop,
@@ -241,8 +375,18 @@ export function refreshQueueAnalysis(ledger, patterns) {
  * Parses and merges one or more Arc CSV files into the client-side ledger.
  * Preserves manual edits & soft-deletes across overlapping uploads, upgrades in-progress rides
  * in-place when exit taps arrive, and guards against myarc.ca's ±1h timestamp shift bug.
+ * All or nothing: if any file is blocked or unreadable, the ledger is left exactly as it was.
  */
-export function ingestCsvFiles(
+export function ingestCsvFiles(ledger, files, patterns, options = {}) {
+  const draft = { ...ledger, rides: ledger.rides.map((ride) => ({ ...ride })) };
+  const result = ingestIntoDraft(draft, files, patterns, options);
+  if (result.status === "ok") {
+    Object.assign(ledger, draft);
+  }
+  return result;
+}
+
+function ingestIntoDraft(
   ledger,
   files,
   patterns,
@@ -304,14 +448,14 @@ export function ingestCsvFiles(
       const msg =
         `Blocked import (${pf.name}): timestamps appear shifted by ${sign}${shiftMinutes} minutes ` +
         `compared to your saved rides (known myarc.ca timezone export bug). ` +
-        `No rides were written from this file to prevent duplicates. Check "Allow ±1h timestamp shift" to override.`;
+        `Nothing was imported, to prevent duplicates. Check "Allow ±1h timestamp shift" to override.`;
       return {
         status: "warning",
         shiftMinutes,
-        addedCount: totalAdded,
-        upgradedCount: totalUpgraded,
-        skippedCount: totalSkipped,
-        inferredCount: totalInferred,
+        addedCount: 0,
+        upgradedCount: 0,
+        skippedCount: 0,
+        inferredCount: 0,
         disambiguateCount: countByStatus(ledger.rides, ["needs_disambiguation"]),
         reviewCount: countByStatus(ledger.rides, ["needs_review", "incomplete"]),
         warnings: allWarnings,
@@ -329,71 +473,52 @@ export function ingestCsvFiles(
 
     const newlyInsertedIncomplete = [];
 
-    for (let i = 0; i < pf.paired.length; i++) {
-      const p = pf.paired[i];
-      const entryIso = p.entry.iso;
-      const exitStop = p.exit ? p.exit.location : null;
-      const exitIso = p.exit ? p.exit.iso : null;
-      const rawKey = makeRawTapKey(p.entry.location, entryIso, exitStop, exitIso);
+    const incoming = pf.paired.map((p) =>
+      classifyPairedTap(p, patterns, analyzer, { autoPickFirst, source })
+    );
+    const incomingKeys = new Set(incoming.map((ride) => ride.raw_tap_key));
 
-      // 1. Exact raw tap key match (confirmed, pending, edited, or soft-deleted)
-      const exactExisting = ledger.rides.find((r) => r.raw_tap_key === rawKey);
-      if (exactExisting) {
+    for (const [i, ride] of incoming.entries()) {
+      if (ledger.rides.some((r) => r.raw_tap_key === ride.raw_tap_key)) {
         fileSkipped++;
         continue;
       }
 
-      // 2. Same start + end span on a manually edited ride (protects rides with edited stop names)
-      if (exitIso !== null) {
-        const sameSpanEdited = ledger.rides.find(
-          (r) => r.is_manually_edited && r.start_time === entryIso && r.end_time === exitIso
-        );
-        if (sameSpanEdited) {
-          fileSkipped++;
-          continue;
-        }
-      }
+      // A stored ride that this file lists itself is another boarding: tapping on, off and on
+      // again within a minute makes two.
+      const stored = ledger.rides
+        .filter(
+          (r) =>
+            r.raw_entry_time === ride.raw_entry_time &&
+            normalizeStopName(r.raw_entry_stop) === normalizeStopName(ride.raw_entry_stop) &&
+            !incomingKeys.has(r.raw_tap_key)
+        )
+        .sort((a, b) => Boolean(a.raw_exit_time) - Boolean(b.raw_exit_time))[0];
 
-      // 3. Check if an unedited incomplete ride can be upgraded in-place now that exit arrived
-      let incompleteMatch = null;
-      if (exitIso !== null) {
-        const entryNorm = normalizeStopName(p.entry.location);
-        incompleteMatch =
-          ledger.rides.find(
-            (r) =>
-              r.raw_entry_time === entryIso &&
-              !r.raw_exit_time &&
-              r.status === "incomplete" &&
-              !r.is_manually_edited &&
-              normalizeStopName(r.raw_entry_stop) === entryNorm
-          ) || null;
-      }
-
-      const classified = classifyPairedTap(p, patterns, analyzer, {
-        autoPickFirst,
-        source,
-      });
-
-      if (incompleteMatch) {
-        Object.assign(incompleteMatch, classified, {
-          id: incompleteMatch.id,
-          note: incompleteMatch.note || "",
-        });
-        fileUpgraded++;
-        fileLines.push(`  [upgraded] ${formatRideLine(incompleteMatch)}`);
-      } else {
-        classified.id = ledger.nextId++;
-        ledger.rides.push(classified);
+      if (!stored) {
+        ride.id = ledger.nextId++;
+        ledger.rides.push(ride);
         fileAdded++;
-        fileLines.push(`  [new]      ${formatRideLine(classified)}`);
-        if (!p.exit && classified.status === "incomplete") {
+        fileLines.push(`  [new]      ${formatRideLine(ride)}`);
+        if (ride.status === "incomplete") {
           const nextEntry = i + 1 < pf.paired.length ? pf.paired[i + 1].entry : null;
-          newlyInsertedIncomplete.push({ ride: classified, pairedTap: p, nextEntry });
+          newlyInsertedIncomplete.push({ ride, pairedTap: pf.paired[i], nextEntry });
         }
+        continue;
+      }
+
+      const before = formatRideLine(stored);
+      if (knowsMore(ride, stored)) Object.assign(stored, withExitTap(stored, ride));
+      if (stored.status === "deleted" || formatRideLine(stored) === before) {
+        fileSkipped++;
+      } else {
+        fileUpgraded++;
+        fileLines.push(`  [upgraded] ${formatRideLine(stored)}`);
       }
     }
 
-    // Optional single-tapper inference for missing-exit rides using RoutePatterns + transfer/next taps
+    // Optional single-tapper inference for missing-exit rides using RoutePatterns + transfer/next taps.
+    // Guesses stay in the review queue with 1-click acceptance instead of being confirmed automatically.
     if (inferMissingTaps && newlyInsertedIncomplete.length > 0) {
       const updatedAnalyzer = new HistoricalAnalyzer(ledger.rides);
       for (const item of newlyInsertedIncomplete) {
@@ -405,14 +530,17 @@ export function ingestCsvFiles(
           updatedAnalyzer.stopRouteCounts
         );
         if (!inf) continue;
-        item.ride.is_guessed = true;
-        item.ride.suggested_exit = null;
-        if (inf.exitStop) item.ride.exit_stop = inf.exitStop;
-        if (inf.endTimeIso) {
-          item.ride.end_time = inf.endTimeIso;
-          item.ride.duration_seconds = Math.max(0, inf.endEpochSec - item.pairedTap.entry.epochSec);
-        }
-        if (inf.candidateRoutes.length > 1 && !autoPickFirst) {
+        const durationSeconds = inf.endTimeIso
+          ? Math.max(0, inf.endEpochSec - item.pairedTap.entry.epochSec)
+          : null;
+        if (inf.candidateRoutes.length > 1) {
+          item.ride.is_guessed = true;
+          item.ride.suggested_exit = null;
+          if (inf.exitStop) item.ride.exit_stop = inf.exitStop;
+          if (inf.endTimeIso) {
+            item.ride.end_time = inf.endTimeIso;
+            item.ride.duration_seconds = durationSeconds;
+          }
           item.ride.status = "needs_disambiguation";
           item.ride.review_reason = "multiple_routes";
           item.ride.candidate_routes = inf.candidateRoutes.map(([rt, dr]) => ({
@@ -423,11 +551,15 @@ export function ingestCsvFiles(
             reason: "Transfer corridor match",
           }));
         } else {
-          item.ride.route = inf.route;
-          item.ride.direction = inf.direction;
-          item.ride.status = "confirmed";
-          item.ride.review_reason = null;
-          item.ride.candidate_routes = [];
+          item.ride.suggested_exit = {
+            route: inf.route,
+            direction: inf.direction,
+            exit_stop: inf.exitStop,
+            end_time: inf.endTimeIso,
+            duration_seconds: durationSeconds ?? 0,
+            source: "transfer_inference",
+            method: inf.method,
+          };
         }
         totalInferred++;
       }
@@ -475,82 +607,33 @@ function countByStatus(rides, statuses) {
 }
 
 export function disambiguateRide(ledger, rideId, route, direction, patterns = null) {
-  const ride = ledger.rides.find((r) => r.id === rideId);
-  if (!ride) return null;
-  ride.route = String(route || "").trim() || null;
-  ride.direction = String(direction || "").trim() || null;
-  ride.status = "confirmed";
-  ride.candidate_routes = [];
-  ride.review_reason = null;
-  ride.is_manually_edited = true;
-  refreshQueueAnalysis(ledger, patterns);
-  return ride;
+  return updateRide(ledger, rideId, { route, direction, status: "confirmed" }, patterns);
 }
 
 export function applyExitSuggestion(ledger, rideId, patterns = null) {
   const ride = ledger.rides.find((r) => r.id === rideId);
-  if (!ride || !ride.suggested_exit) return null;
-  const sugg = ride.suggested_exit;
-  ride.route = sugg.route;
-  ride.direction = sugg.direction;
-  ride.exit_stop = sugg.exit_stop;
-  ride.end_time = sugg.end_time;
-  ride.duration_seconds = sugg.duration_seconds;
-  ride.is_guessed = true;
-  ride.status = "confirmed";
-  ride.candidate_routes = [];
-  ride.suggested_exit = null;
-  ride.review_reason = null;
-  ride.is_manually_edited = true;
-  refreshQueueAnalysis(ledger, patterns);
-  return ride;
+  if (!ride?.suggested_exit) return null;
+  const { route, direction, exit_stop, duration_seconds } = ride.suggested_exit;
+  const end_time = addSecondsToIsoLocal(ride.start_time, duration_seconds); // start may be corrected
+  const changes = { route, direction, exit_stop, end_time, is_guessed: true, status: "confirmed" };
+  return updateRide(ledger, rideId, changes, patterns);
 }
 
-export function updateRide(ledger, rideId, patch, patterns = null) {
+/** Applies what a person changed; see edited(). Throws if the changes make no sense. */
+export function updateRide(ledger, rideId, changes, patterns = null) {
   const ride = ledger.rides.find((r) => r.id === rideId);
   if (!ride) return null;
-
-  if ("route" in patch) ride.route = patch.route ? String(patch.route).trim() : null;
-  if ("direction" in patch) ride.direction = patch.direction ? String(patch.direction).trim() : null;
-  if ("entry_stop" in patch && patch.entry_stop) ride.entry_stop = String(patch.entry_stop).trim();
-  if ("exit_stop" in patch) ride.exit_stop = patch.exit_stop ? String(patch.exit_stop).trim() : null;
-  if ("start_time" in patch && patch.start_time) ride.start_time = String(patch.start_time).trim();
-  if ("end_time" in patch) ride.end_time = patch.end_time ? String(patch.end_time).trim() : null;
-  if ("note" in patch && patch.note !== undefined) ride.note = String(patch.note);
-  if ("is_guessed" in patch && patch.is_guessed !== undefined) {
-    ride.is_guessed = Boolean(patch.is_guessed);
-  }
-
-  if (ride.start_time && ride.end_time) {
-    const sdt = parseIsoLocal(ride.start_time);
-    const edt = parseIsoLocal(ride.end_time);
-    if (sdt && edt) {
-      ride.duration_seconds = edt.epochSec - sdt.epochSec;
-    }
-  } else if (!ride.end_time) {
-    ride.duration_seconds = null;
-  }
-
-  ride.status = patch.status || "confirmed";
-  if (ride.status === "confirmed") {
-    ride.candidate_routes = [];
-    ride.suggested_exit = null;
-    ride.review_reason = null;
-  }
-  ride.is_manually_edited = true;
+  Object.assign(ride, edited(ride, changes));
   refreshQueueAnalysis(ledger, patterns);
   return ride;
 }
 
+/** Hides a ride but keeps everything else about it, so that restoring brings it all back. */
 export function softDeleteRide(ledger, rideId, note = "", patterns = null) {
   const ride = ledger.rides.find((r) => r.id === rideId);
   if (!ride) return null;
   ride.status = "deleted";
   if (note) ride.note = note;
-  ride.candidate_routes = [];
-  ride.suggested_exit = null;
-  ride.review_reason = null;
-  ride.is_manually_edited = true;
   refreshQueueAnalysis(ledger, patterns);
   return ride;
 }
@@ -558,8 +641,7 @@ export function softDeleteRide(ledger, rideId, note = "", patterns = null) {
 export function restoreRide(ledger, rideId, patterns = null) {
   const ride = ledger.rides.find((r) => r.id === rideId);
   if (!ride) return null;
-  ride.status = ride.route ? "confirmed" : "needs_review";
-  ride.is_manually_edited = true;
+  ride.status = statusFromData(ride);
   refreshQueueAnalysis(ledger, patterns);
   return ride;
 }
@@ -640,50 +722,173 @@ export function ridesToCsvString(rides) {
   return lines.join("\n") + "\n";
 }
 
-export function saveLedgerToStorage(ledger, storage = globalThis.localStorage) {
-  if (!storage) return false;
+/** localStorage, or null where the browser blocks it (reading the property can itself throw). */
+function browserStorage() {
   try {
+    return globalThis.localStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
+const VALID_RIDE_STATUSES = new Set([
+  "confirmed",
+  "needs_disambiguation",
+  "needs_review",
+  "incomplete",
+  "deleted",
+]);
+
+function isValidSavedTime(value) {
+  return typeof value === "string" && LOCAL_TIME.test(value) && parseIsoLocal(value) !== null;
+}
+
+function isValidSavedRide(ride) {
+  if (ride === null || typeof ride !== "object" || Array.isArray(ride)) return false;
+  if (!Number.isSafeInteger(ride.id) || ride.id <= 0) return false;
+  if (!isValidSavedTime(ride.start_time)) return false;
+  if (ride.end_time !== undefined && ride.end_time !== null && ride.end_time !== "") {
+    if (!isValidSavedTime(ride.end_time)) return false;
+  }
+  if (typeof ride.status !== "string" || !VALID_RIDE_STATUSES.has(ride.status)) return false;
+  if (
+    ride.review_reason !== undefined &&
+    ride.review_reason !== null &&
+    typeof ride.review_reason !== "string"
+  ) {
+    return false;
+  }
+  if (
+    ride.candidate_routes !== undefined &&
+    (!Array.isArray(ride.candidate_routes) ||
+      !ride.candidate_routes.every((c) => c !== null && typeof c === "object" && !Array.isArray(c)))
+  ) {
+    return false;
+  }
+  if (
+    ride.suggested_exit !== undefined &&
+    ride.suggested_exit !== null &&
+    (typeof ride.suggested_exit !== "object" || Array.isArray(ride.suggested_exit))
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/** Reads a save made by this version of the page. Returns null for anything else. */
+function parseSaved(raw) {
+  try {
+    const parsed = JSON.parse(raw);
+    const saved = Array.isArray(parsed) ? { rides: parsed } : parsed;
+    if (
+      saved === null ||
+      typeof saved !== "object" ||
+      (saved.version ?? STORAGE_VERSION) !== STORAGE_VERSION ||
+      !Array.isArray(saved.rides)
+    ) {
+      return null;
+    }
+    const seenIds = new Set();
+    for (const ride of saved.rides) {
+      if (!isValidSavedRide(ride) || seenIds.has(ride.id)) return null;
+      seenIds.add(ride.id);
+    }
+    return { ...saved, revision: Number(saved.revision) || 0 };
+  } catch {
+    return null;
+  }
+}
+
+/** Serializes every ride (including edits and soft-deletes) as a JSON backup file. */
+export function exportBackup(ledger) {
+  return JSON.stringify(
+    {
+      version: STORAGE_VERSION,
+      exported_at: new Date().toISOString(),
+      isSampleDataset: Boolean(ledger.isSampleDataset),
+      rides: ledger.rides,
+    },
+    null,
+    2
+  );
+}
+
+/** Restores a ledger from a JSON backup string. Throws if the file is not a valid backup. */
+export function restoreBackup(raw) {
+  const saved = typeof raw === "string" ? parseSaved(raw) : null;
+  if (!saved) {
+    throw new Error("This file is not a valid Arc Transit Portal backup.");
+  }
+  return createLedger(structuredClone(saved.rides), Boolean(saved.isSampleDataset));
+}
+
+/**
+ * Saves the ledger. Returns false when nothing was written, with the reason in ledger.saveError:
+ *   "conflict"   - another tab saved or cleared the rides since this ledger was loaded
+ *   "storage"    - the browser refused: storage is full or blocked
+ *   "unreadable" - the existing save could not be read or set aside, so it must not be replaced
+ */
+export function saveLedgerToStorage(ledger, storage = browserStorage()) {
+  if (ledger.saveError === "unreadable") return false;
+  try {
+    const raw = storage.getItem(STORAGE_KEY);
+    const savedRevision = raw ? parseSaved(raw)?.revision : 0;
+    if (savedRevision !== ledger.revision) {
+      ledger.saveError = "conflict";
+      return false;
+    }
     storage.setItem(
       STORAGE_KEY,
       JSON.stringify({
-        version: 1,
+        version: STORAGE_VERSION,
+        revision: ledger.revision + 1,
         isSampleDataset: Boolean(ledger.isSampleDataset),
         rides: ledger.rides,
       })
     );
+    ledger.revision += 1;
+    ledger.saveError = null;
     return true;
   } catch {
+    ledger.saveError = "storage";
     return false;
   }
 }
 
-export function loadLedgerFromStorage(storage = globalThis.localStorage) {
-  if (!storage) return createLedger();
+/** Loads the saved ledger. A save that cannot be read is moved aside, never overwritten. */
+export function loadLedgerFromStorage(storage = browserStorage()) {
+  let raw;
   try {
-    const raw = storage.getItem(STORAGE_KEY);
-    if (!raw) return createLedger();
-    const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) {
-      return createLedger(parsed, false);
-    }
-    if (parsed && Array.isArray(parsed.rides)) {
-      return createLedger(parsed.rides, Boolean(parsed.isSampleDataset));
-    }
+    raw = storage.getItem(STORAGE_KEY);
   } catch {
-    // Ignore malformed storage
+    return { ...createLedger(), saveError: "storage" };
   }
-  return createLedger();
+  if (!raw) return createLedger();
+
+  const saved = parseSaved(raw);
+  if (saved) {
+    return { ...createLedger(saved.rides, saved.isSampleDataset), revision: saved.revision };
+  }
+  try {
+    storage.setItem(`${UNREADABLE_PREFIX}${Date.now()}`, raw);
+    storage.removeItem(STORAGE_KEY);
+    return { ...createLedger(), setAside: true };
+  } catch {
+    return { ...createLedger(), saveError: "unreadable" };
+  }
 }
 
-export function clearLedgerStorage(ledger, storage = globalThis.localStorage) {
-  ledger.rides = [];
-  ledger.nextId = 1;
-  ledger.isSampleDataset = false;
-  if (storage) {
-    try {
-      storage.removeItem(STORAGE_KEY);
-    } catch {
-      // Ignore
+/** Erases every ride from memory and from the browser. Returns false if the browser refused. */
+export function clearLedgerStorage(ledger, storage = browserStorage()) {
+  Object.assign(ledger, createLedger());
+  try {
+    storage.removeItem(STORAGE_KEY);
+    for (const key of Object.keys(storage)) {
+      if (key.startsWith(UNREADABLE_PREFIX)) storage.removeItem(key);
     }
+    return true;
+  } catch {
+    ledger.saveError = "storage";
+    return false;
   }
 }

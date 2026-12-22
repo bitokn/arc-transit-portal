@@ -5,9 +5,6 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Arc Transit Portal — Edmonton Trip Tracker</title>
   <meta name="description" content="Private portal for syncing Edmonton Arc Card trips, disambiguating ETS routes, and viewing monthly commute calendars." />
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
@@ -30,9 +27,6 @@
       <div class="auth-actions">
         <a id="google-login-btn" href="/auth/login" class="btn btn-primary btn-lg">
           Sign in with Google
-        </a>
-        <a href="/try" class="btn btn-secondary btn-lg">
-          Upload Arc CSV (No Sign-In)
         </a>
         <button id="dev-login-btn" type="button" class="btn btn-ghost btn-sm hidden">
           Local Dev Sign-In
@@ -281,12 +275,12 @@
           <input id="edit-exit-stop" type="text" placeholder="Leave blank if missing tap-off" />
         </label>
         <label class="field">
-          <span>Start Time (ISO local)</span>
-          <input id="edit-start-time" type="text" required />
+          <span>Start Time</span>
+          <input id="edit-start-time" type="datetime-local" step="1" required />
         </label>
         <label class="field">
-          <span>End Time (ISO local)</span>
-          <input id="edit-end-time" type="text" placeholder="YYYY-MM-DDTHH:MM:SS" />
+          <span>End Time</span>
+          <input id="edit-end-time" type="datetime-local" step="1" />
         </label>
         <label class="field field-full">
           <span>Correction Note (optional)</span>

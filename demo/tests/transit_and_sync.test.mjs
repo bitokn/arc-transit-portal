@@ -26,6 +26,7 @@ import {
   listMonths,
   listQueueRides,
   loadLedgerFromStorage,
+  refreshQueueAnalysis,
   ridesToCsvString,
   saveLedgerToStorage,
   softDeleteRide,
@@ -35,10 +36,12 @@ import {
   RoutePattern,
   buildLrtPatterns,
   buildPatternsFromBundle,
+  checkTimetableStatus,
   extractBay,
   findMatchingRoutes,
   isSuspiciousStop,
   normalizeStopName,
+  summarizeTimetableCoverage,
 } from "../js/transit.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -260,10 +263,15 @@ test("per-month route color assignment matches visualize_calendar.py palette and
 
 test("smoke test: synthetic sample dataset loads, reconstructs trips, resolves queue, and persists", () => {
   const bundleRaw = fs.readFileSync(path.join(DEMO_DIR, "data", "bus_patterns.json"), "utf8");
-  const sampleCsv = fs.readFileSync(path.join(DEMO_DIR, "data", "sample_arc_export.csv"), "utf8");
+  const committedPatterns = buildPatternsFromBundle(JSON.parse(bundleRaw));
+  assert.ok(committedPatterns.length > 100, "Expected committed ETS GTFS + LRT pattern bundle");
 
-  const patterns = buildPatternsFromBundle(JSON.parse(bundleRaw));
-  assert.ok(patterns.length > 500, "Expected full ETS GTFS + LRT pattern bundle");
+  const fixtureRaw = fs.readFileSync(
+    path.join(DEMO_DIR, "..", "conformance", "sample_fixture_patterns.json"),
+    "utf8"
+  );
+  const sampleCsv = fs.readFileSync(path.join(DEMO_DIR, "data", "sample_arc_export.csv"), "utf8");
+  const patterns = buildPatternsFromBundle(JSON.parse(fixtureRaw));
 
   const ledger = createLedger();
   const res = ingestCsvFiles(
@@ -356,3 +364,121 @@ test("smoke test: synthetic sample dataset loads, reconstructs trips, resolves q
   const csvOut = ridesToCsvString(reloaded.rides.slice(0, 5));
   assert.ok(csvOut.startsWith("Route,Direction,Entry Stop,Exit Stop,Start Time,End Time,Duration,Is Guessed,Status,Note\n"));
 });
+
+test("O1: checkTimetableStatus warns once the bundled timetable has ended", () => {
+  const bundle = {
+    feed_version: "261126_1307",
+    feed_start_date: "20261126",
+    feed_end_date: "20270206",
+  };
+  const valid = checkTimetableStatus(bundle, "2027-02-06");
+  assert.equal(valid.isExpired, false);
+  assert.equal(valid.warningText, "");
+  assert.equal(valid.startDate, "2026-11-26");
+  assert.equal(valid.endDate, "2027-02-06");
+
+  const expired = checkTimetableStatus(bundle, "2027-02-07");
+  assert.equal(expired.isExpired, true);
+  assert.match(expired.warningText, /2027-02-06/);
+  assert.match(expired.warningText, /has ended/i);
+});
+
+test("D12: inferred missing tap-offs stay in the review queue until accepted with one click", () => {
+  const patterns = [
+    RoutePattern.create("5", "Coliseum", [
+      "124 Street & 109A Avenue",
+      "107 Street & Jasper Avenue",
+      "Southgate Transit Centre",
+    ]),
+    ...buildLrtPatterns(),
+  ];
+  const csvText = [
+    "Date,Time,Action,Description,Location,Agency,Service Type,Product,Amount,Balance",
+    "Jan-15-2030,09:20 AM,Usage,Pass Use On Exit,University Station,ETS,ETS LRT,Pass,,",
+    "Jan-15-2030,09:05 AM,Usage,Pass Use On Entry,Southgate Station,ETS,ETS LRT,Pass,,",
+    "Jan-15-2030,09:05 AM,Usage,Pass Missing Tap Fare,Southgate Station,ETS,ETS Local,Pass,,",
+    "Jan-15-2030,08:45 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,",
+  ].join("\n") + "\n";
+
+  const ledger = createLedger();
+  const res = ingestCsvFiles(ledger, [{ name: "arc.csv", text: csvText }], patterns, {
+    inferMissingTaps: true,
+    autoPickFirst: true,
+  });
+  assert.equal(res.status, "ok");
+  assert.equal(res.inferredCount, 1);
+
+  const busRide = ledger.rides.find((r) => r.entry_stop === "124 Street & 109A Avenue");
+  assert.ok(busRide);
+  // Must stay in the review queue (not auto-confirmed), with the inferred exit one click away.
+  assert.equal(busRide.status, "incomplete");
+  assert.equal(busRide.route, null);
+  assert.equal(busRide.suggested_exit?.route, "5");
+  assert.equal(busRide.suggested_exit?.direction, "Coliseum");
+  assert.equal(busRide.suggested_exit?.exit_stop, "Southgate Transit Centre");
+  assert.equal(busRide.suggested_exit?.source, "transfer_inference");
+  assert.equal(listQueueRides(ledger).some((r) => r.id === busRide.id), true);
+
+  // Accepting the 1-click suggestion confirms the ride as guessed.
+  const accepted = applyExitSuggestion(ledger, busRide.id, patterns);
+  assert.equal(accepted.status, "confirmed");
+  assert.equal(accepted.route, "5");
+  assert.equal(accepted.exit_stop, "Southgate Transit Centre");
+  assert.equal(accepted.is_guessed, true);
+});
+
+test("D9: summarizeTimetableCoverage flags out-of-range bus rides and ignores LRT/deleted rides", () => {
+  const status = checkTimetableStatus(
+    { feed_version: "261126_1307", feed_start_date: "20261126", feed_end_date: "20270206" },
+    "2026-12-15"
+  );
+  const rides = [
+    { status: "confirmed", service_type: "ETS Local", start_time: "2026-12-01T08:00:00" }, // in range
+    { status: "confirmed", service_type: "ETS Local", start_time: "2025-10-15T08:00:00" }, // older bus
+    { status: "needs_review", service_type: "ETS Local", start_time: "2027-03-01T08:00:00" }, // newer bus
+    { status: "confirmed", service_type: "ETS LRT", start_time: "2025-10-15T08:30:00" }, // LRT ignored
+    { status: "deleted", service_type: "ETS Local", start_time: "2025-10-15T09:00:00" }, // deleted ignored
+  ];
+  const summary = summarizeTimetableCoverage(rides, status);
+  assert.equal(summary.outOfRangeCount, 2);
+  assert.match(summary.warningText, /2 bus rides fall outside/i);
+  assert.match(summary.warningText, /2026-11-26 to 2027-02-06/);
+
+  const allInRange = summarizeTimetableCoverage([rides[0], rides[3]], status);
+  assert.equal(allInRange.outOfRangeCount, 0);
+  assert.equal(allInRange.warningText, "");
+});
+
+test("D9: refreshQueueAnalysis preserves stored disambiguation candidates even if a newer timetable dropped one", () => {
+  const oldPatterns = [
+    RoutePattern.create("7", "West Edm Mall", ["107 Avenue & 124 Street", "107 Avenue & 142 Street"]),
+    RoutePattern.create("901", "West Edm Mall", ["107 Avenue & 124 Street", "107 Avenue & 142 Street"]),
+  ];
+  const newerPatterns = [
+    RoutePattern.create("7", "West Edm Mall", ["107 Avenue & 124 Street", "107 Avenue & 142 Street"]),
+  ];
+
+  const ledger = createLedger();
+  const csv =
+    "Date,Time,Action,Description,Location,Agency,Service Type,Product,Amount,Balance\n" +
+    "Jan-15-2030,08:26 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,\n" +
+    "Jan-15-2030,08:14 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,\n";
+  ingestCsvFiles(ledger, [{ name: "old.csv", text: csv }], oldPatterns);
+
+  const ambig = ledger.rides[0];
+  assert.equal(ambig.status, "needs_disambiguation");
+  assert.deepEqual(
+    ambig.candidate_routes.map((c) => c.route).sort(),
+    ["7", "901"]
+  );
+
+  // Refreshing queue with a newer timetable that dropped route 901 keeps both stored choices.
+  refreshQueueAnalysis(ledger, newerPatterns);
+  assert.deepEqual(
+    ambig.candidate_routes.map((c) => c.route).sort(),
+    ["7", "901"]
+  );
+});
+
+
+

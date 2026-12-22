@@ -5,16 +5,13 @@ from __future__ import annotations
 import csv
 import datetime as dt
 import io
-import logging
 import os
 import re
 from dataclasses import dataclass
-from urllib.parse import urljoin
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 import requests
 from bs4 import BeautifulSoup
-
-logger = logging.getLogger(__name__)
 
 BASE_URL = "https://www.myarc.ca"
 LOGIN_URL = f"{BASE_URL}/customer-login/"
@@ -28,6 +25,8 @@ DATE_TO_FIELD = "ctl00$MainContent$input_date_to"
 EXPORT_BUTTON = "ctl00$MainContent$input_export"
 EXPORT_LINK = "ctl00$MainContent$export_link"
 
+REQUIRED_COLUMNS = {"Date", "Time", "Description", "Location"}
+
 
 class ArcFetchError(Exception):
     """Generic myarc.ca scraping/network/format error."""
@@ -35,6 +34,10 @@ class ArcFetchError(Exception):
 
 class ArcAuthError(ArcFetchError):
     """Raised when myarc.ca explicitly rejects credentials."""
+
+
+class ArcFormatError(ValueError):
+    """The file is not a readable Arc export. The message is written for the user."""
 
 
 @dataclass(frozen=True)
@@ -45,7 +48,6 @@ class RawTap:
     is_lrt: bool
     tap_type: str  # "entry" | "exit" | "missing"
     description: str
-    agency: str = ""
 
 
 def extract_form_fields(html: str, required_field: str) -> dict[str, str]:
@@ -59,7 +61,8 @@ def extract_form_fields(html: str, required_field: str) -> dict[str, str]:
                 if inp.get("name")
             }
     raise ArcFetchError(
-        f"myarc.ca page is missing expected field '{required_field}'; the site markup may have changed."
+        f"myarc.ca page is missing expected field '{required_field}'; "
+        "the site markup may have changed."
     )
 
 
@@ -101,21 +104,50 @@ def login_myarc(
     return resp.text
 
 
+def _card_label(href: str, link_text: str) -> str:
+    card_id = (parse_qs(urlsplit(href).query).get("card") or [""])[0].strip()
+    text = " ".join(link_text.split())
+    if text and card_id:
+        return text if card_id in text else f"{text} (card {card_id})"
+    if card_id:
+        return f"card {card_id}"
+    return text or href
+
+
+def _find_card_links_with_labels(overview_html: str) -> list[tuple[str, str]]:
+    """Finds all distinct Arc card transaction-history links with human-readable labels."""
+    soup = BeautifulSoup(overview_html, "html.parser")
+    cards: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for tag in soup.find_all("a", href=re.compile(r"transaction-history\?card=")):
+        href = str(tag.get("href") or "").strip()
+        if href and href not in seen:
+            seen.add(href)
+            cards.append((href, _card_label(href, tag.get_text(" ", strip=True))))
+    if not cards:
+        raise ArcFetchError(
+            "No Arc card transaction-history link found on account overview; "
+            "the site may have changed."
+        )
+    return cards
+
+
+def find_card_history_links(overview_html: str) -> list[str]:
+    """Finds all distinct Arc card transaction-history links on the account overview page."""
+    return [href for href, _ in _find_card_links_with_labels(overview_html)]
+
+
 def open_export_page(
     session: requests.Session,
     overview_html: str,
     *,
     base_url: str = BASE_URL,
+    card_href: str | None = None,
 ) -> str:
     """Navigates overview -> transaction-history -> export-transaction-history via postback."""
-    soup = BeautifulSoup(overview_html, "html.parser")
-    link = soup.find("a", href=re.compile(r"transaction-history\?card="))
-    if not link or not link.get("href"):
-        raise ArcFetchError(
-            "No Arc card transaction-history link found on account overview; the site may have changed."
-        )
+    href = card_href if card_href is not None else find_card_history_links(overview_html)[0]
 
-    history_url = urljoin(base_url, link["href"])
+    history_url = urljoin(base_url, href)
     try:
         history = session.get(history_url, timeout=30)
         history.raise_for_status()
@@ -173,6 +205,56 @@ def download_export_csv(
     return filename, resp.content
 
 
+def fetch_arc_exports(
+    email: str,
+    password: str,
+    start: dt.date,
+    end: dt.date,
+    *,
+    session: requests.Session | None = None,
+    base_url: str = BASE_URL,
+    login_url: str = LOGIN_URL,
+    export_url: str = EXPORT_URL,
+    failures_out: list[str] | None = None,
+) -> list[tuple[str, bytes]]:
+    """Logs in to myarc.ca once and downloads the CSV export for every Arc card on the account.
+
+    If one card fails while others succeed, returns the successful exports and appends a message
+    naming each failed card to ``failures_out``. Raises ArcFetchError only if every card fails.
+    """
+    if not email or not password:
+        raise ArcFetchError(
+            "MYARC_EMAIL and MYARC_PASSWORD are not configured in .env on the server."
+        )
+
+    own_session = session is None
+    sess = session or requests.Session()
+    try:
+        sess.headers["User-Agent"] = "Mozilla/5.0 (arc-transit-portal)"
+        overview_html = login_myarc(sess, email, password, login_url=login_url)
+        card_links = _find_card_links_with_labels(overview_html)
+        exports: list[tuple[str, bytes]] = []
+        failures: list[str] = []
+        for href, label in card_links:
+            try:
+                export_html = open_export_page(
+                    sess, overview_html, base_url=base_url, card_href=href
+                )
+                exports.append(
+                    download_export_csv(sess, export_html, start, end, export_url=export_url)
+                )
+            except ArcFetchError as exc:
+                failures.append(f"Failed to export {label}: {exc}")
+        if failures_out is not None:
+            failures_out.extend(failures)
+        if not exports:
+            raise ArcFetchError("; ".join(failures))
+        return exports
+    finally:
+        if own_session:
+            sess.close()
+
+
 def fetch_arc_export(
     email: str,
     password: str,
@@ -184,7 +266,7 @@ def fetch_arc_export(
     login_url: str = LOGIN_URL,
     export_url: str = EXPORT_URL,
 ) -> tuple[str, bytes]:
-    """Performs a full myarc.ca login + CSV download and returns (filename, csv_bytes)."""
+    """Performs a full myarc.ca login + CSV download for the first Arc card."""
     if not email or not password:
         raise ArcFetchError(
             "MYARC_EMAIL and MYARC_PASSWORD are not configured in .env on the server."
@@ -193,7 +275,7 @@ def fetch_arc_export(
     own_session = session is None
     sess = session or requests.Session()
     try:
-        sess.headers["User-Agent"] = "Mozilla/5.0 (bus-tracking-app-silver-guacamole)"
+        sess.headers["User-Agent"] = "Mozilla/5.0 (arc-transit-portal)"
         overview_html = login_myarc(sess, email, password, login_url=login_url)
         export_html = open_export_page(sess, overview_html, base_url=base_url)
         return download_export_csv(sess, export_html, start, end, export_url=export_url)
@@ -203,11 +285,19 @@ def fetch_arc_export(
 
 
 def parse_arc_csv_bytes(content: bytes) -> list[RawTap]:
-    """Parses raw Arc CSV bytes into RawTap entries (preserving Arc's newest-first order)."""
+    """Parses raw Arc CSV bytes into RawTap entries, newest first as Arc writes them.
+
+    Raises ArcFormatError if a tap's date cannot be read. Leaving that tap out would pair the taps
+    around it wrongly. A tap without any date or time is skipped.
+    """
     text = content.decode("utf-8-sig", errors="replace")
     reader = csv.DictReader(io.StringIO(text))
-    if reader.fieldnames:
-        reader.fieldnames = [name.strip() for name in reader.fieldnames]
+    reader.fieldnames = [name.strip() for name in reader.fieldnames or []]
+    if not REQUIRED_COLUMNS.issubset(reader.fieldnames):
+        raise ArcFormatError(
+            "This is not an Arc transaction export: "
+            "it needs the columns Date, Time, Description and Location."
+        )
 
     taps: list[RawTap] = []
     for row in reader:
@@ -232,11 +322,12 @@ def parse_arc_csv_bytes(content: bytes) -> list[RawTap]:
         try:
             timestamp = dt.datetime.strptime(f"{date_str} {time_str}", "%b-%d-%Y %I:%M %p")
         except ValueError as exc:
-            logger.warning("Skipping Arc row with unparseable timestamp '%s %s': %s", date_str, time_str, exc)
-            continue
+            raise ArcFormatError(
+                f'Line {reader.line_num}: cannot read the date "{date_str} {time_str}". Import the '
+                "file as myarc.ca gave it: saving it from a spreadsheet can change the dates."
+            ) from exc
 
         location = (row.get("Location") or "").strip()
-        agency = (row.get("Agency") or "").strip()
         taps.append(
             RawTap(
                 timestamp=timestamp,
@@ -245,7 +336,8 @@ def parse_arc_csv_bytes(content: bytes) -> list[RawTap]:
                 is_lrt=service_type == "ETS LRT",
                 tap_type=tap_type,
                 description=description,
-                agency=agency,
             )
         )
+    if len(taps) >= 2 and taps[0].timestamp < taps[-1].timestamp:
+        taps.reverse()  # someone sorted the file oldest first
     return taps

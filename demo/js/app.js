@@ -9,10 +9,12 @@ import {
   textLuminance,
 } from "./calendar.js";
 import {
+  STORAGE_KEY,
   applyExitSuggestion,
   clearLedgerStorage,
   createLedger,
   disambiguateRide,
+  exportBackup,
   formatDurationShort,
   formatRideLine,
   ingestCsvFiles,
@@ -21,17 +23,23 @@ import {
   listRidesForMonth,
   loadLedgerFromStorage,
   refreshQueueAnalysis,
+  restoreBackup,
   restoreRide,
   ridesToCsvString,
   saveLedgerToStorage,
   softDeleteRide,
   updateRide,
 } from "./ledger.js";
-import { buildPatternsFromBundle } from "./transit.js";
+import {
+  buildPatternsFromBundle,
+  checkTimetableStatus,
+  summarizeTimetableCoverage,
+} from "./transit.js";
 
 const uiState = {
   patterns: [],
   feedVersion: null,
+  timetableStatus: null,
   ledger: createLedger(),
   selectedMonth: null,
   activeView: "calendar",
@@ -47,6 +55,60 @@ function showToast(msg) {
   el.classList.remove("hidden");
   clearTimeout(showToast._t);
   showToast._t = setTimeout(() => el.classList.add("hidden"), 3800);
+}
+
+const plural = (n, noun) => `${n} ${noun}${n === 1 ? "" : "s"}`;
+
+function ownRideCount() {
+  if (uiState.ledger.isSampleDataset) return 0;
+  return uiState.ledger.rides.filter((r) => r.status !== "deleted").length;
+}
+
+/** An empty ledger that may replace the current save. Fill it first, then swap it in. */
+function emptyReplacement() {
+  return { ...createLedger(), revision: uiState.ledger.revision, saveError: uiState.ledger.saveError };
+}
+
+/** Saves and redraws. Claims success only if the browser really stored the change. */
+function commit(successMessage) {
+  const saved = saveLedgerToStorage(uiState.ledger);
+  if (uiState.ledger.saveError === "conflict") {
+    uiState.ledger = loadLedgerFromStorage();
+    renderAll();
+    showToast("Your rides changed in another tab, so this change was not saved. Please try again.");
+    return;
+  }
+  renderAll();
+  showToast(saved ? successMessage : "Not saved. See the warning above.");
+}
+
+function renderSaveWarning() {
+  const { saveError, setAside } = uiState.ledger;
+  let text = "";
+  if (saveError === "storage") {
+    text =
+      "Your rides are not being saved: this browser is out of storage space or blocks it for this site. " +
+      'Click "Back up" to save a JSON copy before you close this page.';
+  } else if (saveError === "unreadable") {
+    text =
+      "The rides saved in this browser could not be read. They were left untouched, so nothing new can be saved here.";
+  } else if (setAside) {
+    text =
+      "The rides saved in this browser could not be read. They were set aside, not deleted, and this list starts empty.";
+  }
+  $("save-warning-banner").textContent = text;
+  $("save-warning-banner").classList.toggle("hidden", !text);
+}
+
+let persistenceRequested = false;
+function requestPersistentStorage() {
+  if (persistenceRequested) return;
+  persistenceRequested = true;
+  try {
+    navigator.storage?.persist?.().catch?.(() => {});
+  } catch {
+    // Best-effort only; some browsers restrict or omit navigator.storage.
+  }
 }
 
 function escapeHtml(str) {
@@ -81,6 +143,24 @@ function getImportOptions() {
   };
 }
 
+function renderTimetableWarning() {
+  const banner = $("timetable-warning-banner");
+  if (!banner) return;
+  const parts = [];
+  if (uiState.timetableStatus?.warningText) {
+    parts.push(uiState.timetableStatus.warningText);
+  }
+  if (uiState.timetableStatus && !uiState.ledger.isSampleDataset) {
+    const coverage = summarizeTimetableCoverage(uiState.ledger.rides, uiState.timetableStatus);
+    if (coverage.warningText) {
+      parts.push(coverage.warningText);
+    }
+  }
+  const text = parts.join(" ");
+  banner.textContent = text;
+  banner.classList.toggle("hidden", !text);
+}
+
 async function ensurePatternsLoaded() {
   if (uiState.patterns.length > 0) return uiState.patterns;
   const resp = await fetch("./data/bus_patterns.json");
@@ -89,8 +169,14 @@ async function ensurePatternsLoaded() {
   }
   const bundle = await resp.json();
   uiState.patterns = buildPatternsFromBundle(bundle);
-  uiState.feedVersion = bundle.feed_version || "cached";
-  $("gtfs-badge").textContent = `ETS GTFS ${uiState.feedVersion} · ${uiState.patterns.length} patterns`;
+  uiState.timetableStatus = checkTimetableStatus(bundle);
+  uiState.feedVersion = uiState.timetableStatus.feedVersion;
+  const expiryLabel = uiState.timetableStatus.isExpired
+    ? ` · expired ${uiState.timetableStatus.endDate}`
+    : "";
+  $("gtfs-badge").textContent =
+    `ETS GTFS ${uiState.feedVersion} · ${uiState.patterns.length} patterns${expiryLabel}`;
+  renderTimetableWarning();
   return uiState.patterns;
 }
 
@@ -110,17 +196,11 @@ async function handleUploadedFiles(fileList) {
       files.map(async (f) => ({ name: f.name, text: await f.text() }))
     );
 
-    // If the visitor was exploring synthetic sample data, replace it cleanly with their own CSVs
-    const replacedSample = uiState.ledger.isSampleDataset && uiState.ledger.rides.length > 0;
-    if (replacedSample) {
-      clearLedgerStorage(uiState.ledger);
-      uiState.selectedMonth = null;
-      uiState.routeFilter = null;
-    }
-
-    const opts = getImportOptions();
-    const res = ingestCsvFiles(uiState.ledger, texts, patterns, {
-      ...opts,
+    // A visitor's own CSVs replace the synthetic sample, but only once they have been read.
+    const replacesSample = uiState.ledger.isSampleDataset && uiState.ledger.rides.length > 0;
+    const target = replacesSample ? emptyReplacement() : uiState.ledger;
+    const res = ingestCsvFiles(target, texts, patterns, {
+      ...getImportOptions(),
       source: "csv_upload",
       isSample: false,
     });
@@ -132,27 +212,32 @@ async function handleUploadedFiles(fileList) {
       return;
     }
 
-    saveLedgerToStorage(uiState.ledger);
     showParseLog(
-      `Processed ${files.length} CSV${files.length === 1 ? "" : "s"} (${res.addedCount} new, ${res.upgradedCount} upgraded, ${res.skippedCount} skipped)`,
+      `Processed ${plural(files.length, "CSV")} (${res.addedCount} new, ${res.upgradedCount} upgraded, ${res.skippedCount} skipped)`,
       res.summaryText,
       false
     );
-
-    const months = listMonths(uiState.ledger);
-    if (months.length > 0 && (!uiState.selectedMonth || replacedSample)) {
-      uiState.selectedMonth = months[0].month;
+    if (res.addedCount + res.upgradedCount + res.skippedCount === 0) {
+      showToast("No rides found in that file. Nothing was changed.");
+      return;
     }
-    renderAll();
 
-    if (replacedSample) {
-      showToast(`Replaced sample data with ${res.addedCount} ride${res.addedCount === 1 ? "" : "s"} from your CSV.`);
+    uiState.ledger = target;
+    if (replacesSample) {
+      uiState.selectedMonth = null;
+      uiState.routeFilter = null;
+    }
+
+    requestPersistentStorage();
+
+    if (replacesSample) {
+      commit(`Replaced sample data with ${plural(res.addedCount, "ride")} from your CSV.`);
     } else if (res.upgradedCount > 0) {
-      showToast(`Added ${res.addedCount}, upgraded ${res.upgradedCount} in-progress ride${res.upgradedCount === 1 ? "" : "s"}.`);
+      commit(`Added ${res.addedCount}, upgraded ${plural(res.upgradedCount, "in-progress ride")}.`);
     } else if (res.addedCount > 0) {
-      showToast(`Loaded ${res.addedCount} new ride${res.addedCount === 1 ? "" : "s"} (${res.skippedCount} duplicates skipped).`);
+      commit(`Loaded ${plural(res.addedCount, "new ride")} (${res.skippedCount} duplicates skipped).`);
     } else {
-      showToast(`All ${res.skippedCount} ride${res.skippedCount === 1 ? "" : "s"} already in browser (edits preserved).`);
+      commit(`All ${plural(res.skippedCount, "ride")} already in browser (edits preserved).`);
     }
   } catch (err) {
     showToast(err.message || "Failed to parse CSV.");
@@ -162,6 +247,16 @@ async function handleUploadedFiles(fileList) {
 }
 
 async function loadSampleDataset() {
+  const own = ownRideCount();
+  if (
+    own > 0 &&
+    !window.confirm(
+      `Replace your ${plural(own, "saved ride")} with sample data? Your rides exist only in this browser and cannot be recovered.`
+    )
+  ) {
+    return;
+  }
+
   const btns = [$("try-sample-btn"), $("reload-sample-btn")];
   for (const b of btns) if (b) b.disabled = true;
   $("shift-warning-banner").classList.add("hidden");
@@ -176,9 +271,9 @@ async function loadSampleDataset() {
     }
     const csvText = await csvResp.text();
 
-    clearLedgerStorage(uiState.ledger);
+    const sample = emptyReplacement();
     const res = ingestCsvFiles(
-      uiState.ledger,
+      sample,
       [{ name: "sample_arc_export.csv", text: csvText }],
       patterns,
       {
@@ -190,18 +285,15 @@ async function loadSampleDataset() {
       }
     );
 
-    saveLedgerToStorage(uiState.ledger);
-    const months = listMonths(uiState.ledger);
-    uiState.selectedMonth = months[0]?.month || null;
+    uiState.ledger = sample;
+    uiState.selectedMonth = null;
     uiState.routeFilter = null;
-
     showParseLog(
       `Loaded synthetic sample dataset (${res.addedCount} rides across Oct–Nov 2025)`,
       res.summaryText,
       false
     );
-    renderAll();
-    showToast(`Loaded ${res.addedCount} synthetic sample rides — ${res.disambiguateCount + res.reviewCount} items ready in review queue.`);
+    commit(`Loaded ${res.addedCount} synthetic sample rides — ${res.disambiguateCount + res.reviewCount} items ready in review queue.`);
   } catch (err) {
     showToast(err.message || "Could not load sample data.");
   } finally {
@@ -240,6 +332,8 @@ function renderAll() {
     $("topbar-meta").textContent = "Edmonton Arc Card & ETS GTFS Trip Reconstructor";
   }
 
+  renderTimetableWarning();
+  renderSaveWarning();
   renderQueue();
 
   const months = listMonths(uiState.ledger);
@@ -290,7 +384,7 @@ function renderQueue() {
               .map(
                 (c, idx) => `
               <button type="button" class="candidate-btn ${idx === 0 ? "top-pick" : ""}"
-                data-action="pick-route" data-ride-id="${r.id}"
+                data-action="pick-route" data-ride-id="${escapeHtml(r.id)}"
                 data-route="${escapeHtml(c.route)}" data-dir="${escapeHtml(c.direction)}">
                 <span class="candidate-title">${escapeHtml(c.route)} (${escapeHtml(c.direction)})</span>
                 <span class="candidate-sub">${escapeHtml(c.reason || "Schedule match")}</span>
@@ -300,10 +394,12 @@ function renderQueue() {
           </div>`;
       } else if (r.status === "incomplete" && r.suggested_exit) {
         const s = r.suggested_exit;
+        const prefix =
+          s.source === "transfer_inference" ? "Apply transfer guess" : "Apply history suggestion";
         bodyHtml = `
           <div class="queue-card-actions">
-            <button type="button" class="btn btn-primary btn-sm suggestion-btn" data-action="apply-suggestion" data-ride-id="${r.id}">
-              Apply history suggestion: ${escapeHtml(s.route)} (${escapeHtml(s.direction)}) &rarr; ${escapeHtml(s.exit_stop)} (~${escapeHtml(formatDurationShort(s.duration_seconds))})
+            <button type="button" class="btn btn-primary btn-sm suggestion-btn" data-action="apply-suggestion" data-ride-id="${escapeHtml(r.id)}">
+              ${prefix}: ${escapeHtml(s.route)} (${escapeHtml(s.direction)}) &rarr; ${escapeHtml(s.exit_stop)} (~${escapeHtml(formatDurationShort(s.duration_seconds))})
             </button>
           </div>`;
       }
@@ -321,8 +417,8 @@ function renderQueue() {
           </div>
           ${bodyHtml}
           <div class="queue-card-actions">
-            <button type="button" class="btn btn-secondary btn-xs" data-action="edit-ride" data-ride-id="${r.id}">Edit manually</button>
-            <button type="button" class="btn btn-danger-ghost btn-xs" data-action="delete-ride" data-ride-id="${r.id}">Delete phantom tap</button>
+            <button type="button" class="btn btn-secondary btn-xs" data-action="edit-ride" data-ride-id="${escapeHtml(r.id)}">Edit manually</button>
+            <button type="button" class="btn btn-danger-ghost btn-xs" data-action="delete-ride" data-ride-id="${escapeHtml(r.id)}">Delete phantom tap</button>
           </div>
         </article>`;
     })
@@ -349,7 +445,7 @@ function renderMonthSelector(months) {
         year: "numeric",
         timeZone: "UTC",
       });
-      return `<option value="${m.month}" ${m.month === uiState.selectedMonth ? "selected" : ""}>${escapeHtml(`${label} (${m.total_rides})`)}</option>`;
+      return `<option value="${escapeHtml(m.month)}" ${m.month === uiState.selectedMonth ? "selected" : ""}>${escapeHtml(`${label} (${m.total_rides})`)}</option>`;
     })
     .join("");
 }
@@ -382,7 +478,7 @@ function renderSelectedMonth() {
             const pending = r.status !== "confirmed" ? "pending-stripe" : "";
             const txtColor = textLuminance(r.color) > 155 ? "#000000" : "#FFFFFF";
             const tooltip = `${r.route} (${r.direction}) · ${r.time_label} · ${r.entry_stop} → ${r.exit_stop || "Unknown"} (${formatDurationShort(r.duration_seconds)})`;
-            return `<button type="button" class="cal-bar ${dimmed} ${pending}" style="background-color:${r.color};color:${txtColor}" title="${escapeHtml(tooltip)}" data-action="edit-ride" data-ride-id="${r.id}"><span>${escapeHtml(r.route)}</span></button>`;
+            return `<button type="button" class="cal-bar ${dimmed} ${pending}" style="background-color:${escapeHtml(r.color)};color:${txtColor}" title="${escapeHtml(tooltip)}" data-action="edit-ride" data-ride-id="${escapeHtml(r.id)}"><span>${escapeHtml(r.route)}</span></button>`;
           })
           .join("");
         cells.push(
@@ -401,7 +497,7 @@ function renderSelectedMonth() {
       .map((item) => {
         const key = `${item.route}||${item.direction}`;
         const active = uiState.routeFilter === key ? "active" : "";
-        return `<button type="button" class="legend-item ${active}" data-filter-key="${escapeHtml(key)}"><span class="legend-swatch" style="background:${item.color}"></span><span>${escapeHtml(item.label)}</span></button>`;
+        return `<button type="button" class="legend-item ${active}" data-filter-key="${escapeHtml(key)}"><span class="legend-swatch" style="background:${escapeHtml(item.color)}"></span><span>${escapeHtml(item.label)}</span></button>`;
       })
       .join("");
   }
@@ -424,8 +520,8 @@ function renderSelectedMonth() {
             : "";
         const actionBtn =
           r.status === "deleted"
-            ? `<button type="button" class="btn btn-secondary btn-xs" data-action="restore-ride" data-ride-id="${r.id}">Restore</button>`
-            : `<button type="button" class="btn btn-secondary btn-xs" data-action="edit-ride" data-ride-id="${r.id}">Edit</button>`;
+            ? `<button type="button" class="btn btn-secondary btn-xs" data-action="restore-ride" data-ride-id="${escapeHtml(r.id)}">Restore</button>`
+            : `<button type="button" class="btn btn-secondary btn-xs" data-action="edit-ride" data-ride-id="${escapeHtml(r.id)}">Edit</button>`;
         return `
           <tr>
             <td class="mono">${escapeHtml(start)} &ndash; ${escapeHtml(end)}</td>
@@ -467,8 +563,9 @@ function openRideModal(rideId) {
   $("edit-direction").value = ride.direction || "";
   $("edit-entry-stop").value = ride.entry_stop || "";
   $("edit-exit-stop").value = ride.exit_stop || "";
-  $("edit-start-time").value = ride.start_time || "";
-  $("edit-end-time").value = ride.end_time || "";
+  const toDatetimeLocal = (iso) => String(iso || "").trim().replace(" ", "T").slice(0, 19);
+  $("edit-start-time").value = toDatetimeLocal(ride.start_time);
+  $("edit-end-time").value = toDatetimeLocal(ride.end_time);
   $("edit-note").value = ride.note || "";
 
   $("ride-modal").showModal();
@@ -532,8 +629,64 @@ for (const id of ["opt-infer-missing-compact", "opt-auto-pick-compact", "opt-all
   $(id).addEventListener("change", () => syncOptionCheckboxes("compact"));
 }
 
+function downloadBackup() {
+  const json = exportBackup(uiState.ledger);
+  const blob = new Blob([json], { type: "application/json;charset=utf-8" });
+  const a = document.createElement("a");
+  const today = new Date().toISOString().slice(0, 10);
+  a.href = URL.createObjectURL(blob);
+  a.download = `arc_transit_backup_${today}.json`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  showToast(`Downloaded backup (${plural(uiState.ledger.rides.length, "ride")}).`);
+}
+
+async function handleRestoreFile(file) {
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const restored = restoreBackup(text);
+    const own = ownRideCount();
+    if (
+      own > 0 &&
+      !window.confirm(
+        `Replace your ${plural(own, "saved ride")} with ${plural(restored.rides.length, "ride")} from this backup?`
+      )
+    ) {
+      return;
+    }
+    uiState.ledger = {
+      ...restored,
+      revision: uiState.ledger.revision,
+      saveError: uiState.ledger.saveError,
+    };
+    if (uiState.patterns.length > 0) {
+      refreshQueueAnalysis(uiState.ledger, uiState.patterns);
+    }
+    uiState.selectedMonth = null;
+    uiState.routeFilter = null;
+    $("shift-warning-banner").classList.add("hidden");
+    if (!uiState.ledger.isSampleDataset) {
+      requestPersistentStorage();
+    }
+    commit(`Restored ${plural(uiState.ledger.rides.length, "ride")} from backup.`);
+  } catch (err) {
+    showToast(err.message || "Could not restore backup file.");
+  } finally {
+    $("restore-file-input").value = "";
+  }
+}
+
 $("try-sample-btn").addEventListener("click", () => loadSampleDataset());
 $("reload-sample-btn").addEventListener("click", () => loadSampleDataset());
+$("backup-btn").addEventListener("click", () => downloadBackup());
+$("restore-btn").addEventListener("click", () => $("restore-file-input").click());
+$("hero-restore-btn").addEventListener("click", () => $("restore-file-input").click());
+$("restore-file-input").addEventListener("change", (e) => {
+  if (e.target.files?.[0]) {
+    handleRestoreFile(e.target.files[0]);
+  }
+});
 
 $("toggle-import-opts-btn").addEventListener("click", () => {
   const drawer = $("compact-options-drawer");
@@ -551,7 +704,14 @@ $("close-output-btn").addEventListener("click", () => {
 });
 
 $("clear-data-btn").addEventListener("click", () => {
-  clearLedgerStorage(uiState.ledger);
+  const own = ownRideCount();
+  if (
+    own > 0 &&
+    !window.confirm(`Delete all ${plural(own, "ride")} saved in this browser? This cannot be undone.`)
+  ) {
+    return;
+  }
+  const cleared = clearLedgerStorage(uiState.ledger);
   uiState.selectedMonth = null;
   uiState.routeFilter = null;
   uiState.hasParseLog = false;
@@ -559,8 +719,32 @@ $("clear-data-btn").addEventListener("click", () => {
   $("toggle-log-btn").classList.add("hidden");
   $("shift-warning-banner").classList.add("hidden");
   renderAll();
-  showToast("Cleared browser ride data.");
+  showToast(cleared ? "Cleared browser ride data." : "This browser refused to clear its saved data.");
 });
+
+/** Throws an Error written for the user when the action makes no sense for this ride. */
+function runRideAction(action, rideId, actionEl) {
+  const { ledger, patterns } = uiState;
+  if (action === "pick-route") {
+    const rt = actionEl.getAttribute("data-route");
+    const dr = actionEl.getAttribute("data-dir");
+    disambiguateRide(ledger, rideId, rt, dr, patterns);
+    commit(`Confirmed ${rt} (${dr}).`);
+  } else if (action === "apply-suggestion") {
+    const updated = applyExitSuggestion(ledger, rideId, patterns);
+    if (updated) {
+      commit(`Applied ${updated.route} (${updated.direction}) → ${updated.exit_stop}.`);
+    }
+  } else if (action === "edit-ride") {
+    openRideModal(rideId);
+  } else if (action === "delete-ride") {
+    softDeleteRide(ledger, rideId, "Deleted from review queue", patterns);
+    commit("Phantom tap deleted (protected across re-uploads).");
+  } else if (action === "restore-ride") {
+    restoreRide(ledger, rideId, patterns);
+    commit("Ride restored.");
+  }
+}
 
 document.addEventListener("click", (e) => {
   const filterBtn = e.target.closest("[data-filter-key]");
@@ -576,32 +760,10 @@ document.addEventListener("click", (e) => {
   const action = actionEl.getAttribute("data-action");
   const rideId = Number(actionEl.getAttribute("data-ride-id"));
 
-  if (action === "pick-route") {
-    const rt = actionEl.getAttribute("data-route");
-    const dr = actionEl.getAttribute("data-dir");
-    disambiguateRide(uiState.ledger, rideId, rt, dr, uiState.patterns);
-    saveLedgerToStorage(uiState.ledger);
-    renderAll();
-    showToast(`Confirmed ${rt} (${dr}).`);
-  } else if (action === "apply-suggestion") {
-    const updated = applyExitSuggestion(uiState.ledger, rideId, uiState.patterns);
-    saveLedgerToStorage(uiState.ledger);
-    renderAll();
-    if (updated) {
-      showToast(`Applied ${updated.route} (${updated.direction}) → ${updated.exit_stop}.`);
-    }
-  } else if (action === "edit-ride") {
-    openRideModal(rideId);
-  } else if (action === "delete-ride") {
-    softDeleteRide(uiState.ledger, rideId, "Deleted from review queue", uiState.patterns);
-    saveLedgerToStorage(uiState.ledger);
-    renderAll();
-    showToast("Phantom tap deleted (protected across re-uploads).");
-  } else if (action === "restore-ride") {
-    restoreRide(uiState.ledger, rideId, uiState.patterns);
-    saveLedgerToStorage(uiState.ledger);
-    renderAll();
-    showToast("Ride restored.");
+  try {
+    runRideAction(action, rideId, actionEl);
+  } catch (err) {
+    showToast(err.message);
   }
 });
 
@@ -687,47 +849,43 @@ $("modal-cancel-btn").addEventListener("click", () => $("ride-modal").close());
 $("ride-edit-form").addEventListener("submit", (e) => {
   e.preventDefault();
   const rideId = Number($("edit-ride-id").value);
-  const startVal = $("edit-start-time").value.trim();
-  const endVal = $("edit-end-time").value.trim();
-  const isoRe = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2})?$/;
-  if (!isoRe.test(startVal)) {
-    showToast("Invalid Start Time. Use YYYY-MM-DDTHH:MM:SS.");
+  const changes = {
+    route: $("edit-route").value,
+    direction: $("edit-direction").value,
+    entry_stop: $("edit-entry-stop").value,
+    exit_stop: $("edit-exit-stop").value,
+    start_time: $("edit-start-time").value,
+    end_time: $("edit-end-time").value,
+    note: $("edit-note").value,
+    status: "confirmed",
+  };
+  try {
+    updateRide(uiState.ledger, rideId, changes, uiState.patterns);
+  } catch (err) {
+    showToast(err.message);
     return;
   }
-  if (endVal && !isoRe.test(endVal)) {
-    showToast("Invalid End Time. Use YYYY-MM-DDTHH:MM:SS.");
-    return;
-  }
-
-  updateRide(
-    uiState.ledger,
-    rideId,
-    {
-      route: $("edit-route").value,
-      direction: $("edit-direction").value,
-      entry_stop: $("edit-entry-stop").value,
-      exit_stop: $("edit-exit-stop").value || null,
-      start_time: startVal.replace(" ", "T"),
-      end_time: endVal ? endVal.replace(" ", "T") : null,
-      note: $("edit-note").value.trim(),
-      status: "confirmed",
-    },
-    uiState.patterns
-  );
-  saveLedgerToStorage(uiState.ledger);
   $("ride-modal").close();
-  renderAll();
-  showToast("Ride saved locally.");
+  commit("Ride saved locally.");
 });
 
 $("modal-delete-btn").addEventListener("click", () => {
   const rideId = Number($("edit-ride-id").value);
   const note = $("edit-note").value.trim() || "Manually deleted";
   softDeleteRide(uiState.ledger, rideId, note, uiState.patterns);
-  saveLedgerToStorage(uiState.ledger);
   $("ride-modal").close();
+  commit("Ride soft-deleted (protected across re-uploads).");
+});
+
+// Another tab changed the rides: show its version now instead of colliding with it on the next save.
+window.addEventListener("storage", (e) => {
+  if (e.key !== null && e.key !== STORAGE_KEY) return;
+  if ($("ride-modal").open) {
+    $("ride-modal").close();
+    showToast("Your rides changed in another tab. Please make this edit again.");
+  }
+  uiState.ledger = loadLedgerFromStorage();
   renderAll();
-  showToast("Ride soft-deleted (protected across re-uploads).");
 });
 
 /* --- Bootstrap --- */
