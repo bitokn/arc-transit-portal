@@ -244,7 +244,7 @@ from pathlib import Path
 args = sys.argv[1:]
 if not args or args[0] == "daemon-reload":
     sys.exit(0)
-if args[0] != "restart":
+if args[0] not in {{"restart", "stop"}}:
     sys.exit(0)
 
 app_dir = Path({str(app_dir)!r})
@@ -267,6 +267,9 @@ if pid_file.exists():
     except Exception:
         pass
     pid_file.unlink(missing_ok=True)
+
+if args[0] == "stop":
+    sys.exit(0)
 
 unit = unit_path.read_text(encoding="utf-8")
 unit_local = unit.replace("/opt/bus-tracker", str(app_dir)).replace(
@@ -376,3 +379,112 @@ def test_install_release_starts_real_app_with_env_example_relative_paths(tmp_pat
 
     readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     assert "cd /opt/bus-tracker &&" in readme
+
+
+def test_rollback_restores_database_backup_after_failed_migration(tmp_path: Path):
+    import time
+    import urllib.request
+
+    from app.db import CURRENT_SCHEMA_VERSION
+
+    app_dir = tmp_path / "opt"
+    app_dir.mkdir(parents=True)
+    unit_dest = tmp_path / "bus-tracker.service"
+    pid_file = tmp_path / "app.pid"
+    log_file = tmp_path / "app.log"
+    port = _free_port()
+
+    example = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
+    env_text = re.sub(r"^APP_SECRET_KEY=.*$", f"APP_SECRET_KEY={'x' * 48}", example, flags=re.M)
+    env_text = re.sub(
+        r"^BASE_URL=.*$", "BASE_URL=https://transit.example.com", env_text, flags=re.M
+    )
+    (app_dir / ".env").write_text(env_text, encoding="utf-8")
+
+    systemctl = _make_real_systemctl(tmp_path, app_dir, unit_dest, port, pid_file, log_file)
+    journalctl = _make_fake_bin(
+        tmp_path, "fake-journalctl", f'cat "{log_file}" 2>/dev/null || true\n'
+    )
+    base_env = os.environ | {
+        "APP_DIR": str(app_dir),
+        "UNIT_DEST": str(unit_dest),
+        "HEALTH_URL": f"http://127.0.0.1:{port}/health",
+        "HEALTH_TIMEOUT_SEC": "4",
+        "VENV_SOURCE": str(_venv_root()),
+        "SKIP_CHOWN": "1",
+        "SYSTEMCTL_CMD": str(systemctl),
+        "JOURNALCTL_CMD": str(journalctl),
+    }
+
+    stage1 = _make_stage(tmp_path / "r1")
+    try:
+        # 1. Deploy good release v1 and seed a user row in the live database.
+        r1 = subprocess.run(
+            ["bash", str(INSTALL_SCRIPT), str(stage1)],
+            env=base_env,
+            capture_output=True,
+            text=True,
+        )
+        assert r1.returncode == 0, f"Release 1 failed:\n{r1.stdout}\n{r1.stderr}"
+        prev_release = (app_dir / "current").resolve()
+
+        db_path = app_dir / "data" / "bus_tracker.db"
+        Database(db_path).upsert_user("owner@example.com")
+
+        # 2. Build a broken release v2 that migrates the DB to a higher schema version,
+        #    then crashes during startup (after migration) so /health fails.
+        stage2 = _make_stage(tmp_path / "r2")
+        db_py = stage2 / "app" / "db.py"
+        db_src = db_py.read_text(encoding="utf-8")
+        next_ver = CURRENT_SCHEMA_VERSION + 1
+        db_src = db_src.replace(
+            "CURRENT_SCHEMA_VERSION: int = MIGRATIONS[-1][0]",
+            f"def _migrate_v{next_ver}(conn: sqlite3.Connection) -> None:\n"
+            f'    conn.execute("CREATE TABLE v{next_ver}_marker (id INTEGER PRIMARY KEY)")\n\n'
+            f"MIGRATIONS = (*MIGRATIONS, ({next_ver}, _migrate_v{next_ver}))\n"
+            "CURRENT_SCHEMA_VERSION: int = MIGRATIONS[-1][0]",
+        )
+        db_py.write_text(db_src, encoding="utf-8")
+
+        main_py = stage2 / "app" / "main.py"
+        main_src = main_py.read_text(encoding="utf-8")
+        main_src = main_src.replace(
+            "    auth = AuthManager(cfg, db)",
+            '    raise RuntimeError("boom after DB migration")',
+        )
+        main_py.write_text(main_src, encoding="utf-8")
+
+        # 3. Attempt deploying broken release v2; it must fail and roll back cleanly.
+        r2 = subprocess.run(
+            ["bash", str(INSTALL_SCRIPT), str(stage2)],
+            env=base_env,
+            capture_output=True,
+            text=True,
+        )
+        assert r2.returncode != 0
+        assert (app_dir / "current").resolve() == prev_release
+
+        # 4. After rollback, the DB must be restored to CURRENT_SCHEMA_VERSION and
+        #    Release 1 must actually be healthy again (not crashed on a newer user_version).
+        conn = sqlite3.connect(db_path)
+        try:
+            ver = conn.execute("PRAGMA user_version").fetchone()[0]
+            email = conn.execute("SELECT email FROM users").fetchone()[0]
+        finally:
+            conn.close()
+        assert ver == CURRENT_SCHEMA_VERSION
+        assert email == "owner@example.com"
+
+        healthy = False
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1.0) as resp:
+                    if resp.status == 200:
+                        healthy = True
+                        break
+            except Exception:
+                time.sleep(0.15)
+        assert healthy, f"Old release failed to restart after rollback:\n{log_file.read_text()}"
+    finally:
+        _stop_pid_file(pid_file)

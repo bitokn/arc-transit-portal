@@ -48,6 +48,8 @@ RELEASE_DIR="${RELEASES_DIR}/${RELEASE_ID}"
 PREV_CURRENT=""
 PREV_UNIT_BACKUP=""
 PREV_ENV_BACKUP=""
+BACKUP_PATH=""
+BACKUP_SCHEMA_VERSION=""
 SWITCHED=false
 INSTALLED_OK=false
 
@@ -115,7 +117,7 @@ if [ ! -f "${CANDIDATE_ENV}" ]; then
 fi
 
 echo "==> Validating server configuration against the new code..."
-(
+DB_PATH="$(
   cd "${APP_DIR}"
   env -i \
     PATH="${PATH}" \
@@ -126,20 +128,22 @@ import os, sys
 from pathlib import Path
 from app.config import ConfigError, load_settings
 try:
-    load_settings(Path(os.environ["CANDIDATE_ENV"]))
+    cfg = load_settings(Path(os.environ["CANDIDATE_ENV"]))
 except ConfigError as exc:
     print(f"Configuration check failed: {exc}", file=sys.stderr)
     sys.exit(2)
+print(cfg.db_path)
 '
-)
+)"
+DB_PATH="${DB_PATH:-${DATA_DIR}/bus_tracker.db}"
 
 own_path "${RELEASE_DIR}"
 
-DB_PATH="${DATA_DIR}/bus_tracker.db"
 if [ -f "${DB_PATH}" ]; then
   BACKUP_PATH="${BACKUPS_DIR}/bus_tracker-${RELEASE_ID}.db"
   echo "==> Backing up SQLite database with VACUUM INTO -> ${BACKUP_PATH}..."
-  run_as_service_user "${RELEASE_DIR}/.venv/bin/python" -c '
+  BACKUP_SCHEMA_VERSION="$(
+    run_as_service_user "${RELEASE_DIR}/.venv/bin/python" -c '
 import sqlite3, sys
 src, dst = sys.argv[1], sys.argv[2]
 conn = sqlite3.connect(src, timeout=30.0)
@@ -147,7 +151,13 @@ try:
     conn.execute("VACUUM INTO ?", [dst])
 finally:
     conn.close()
+bconn = sqlite3.connect(dst, timeout=30.0)
+try:
+    print(int(bconn.execute("PRAGMA user_version").fetchone()[0]))
+finally:
+    bconn.close()
 ' "${DB_PATH}" "${BACKUP_PATH}"
+  )"
   chmod 600 "${BACKUP_PATH}"
 fi
 
@@ -168,6 +178,29 @@ fi
 
 rollback() {
   echo "ERROR: New release failed verification — rolling back..." >&2
+  "${SYSTEMCTL_CMD}" stop "${SERVICE_NAME}" || true
+  if [ -n "${BACKUP_PATH}" ] && [ -f "${BACKUP_PATH}" ] && [ -n "${BACKUP_SCHEMA_VERSION}" ]; then
+    LIVE_SCHEMA_VERSION="$(
+      "${RELEASE_DIR}/.venv/bin/python" -c '
+import sqlite3, sys
+try:
+    conn = sqlite3.connect(sys.argv[1], timeout=10.0)
+    try:
+        print(int(conn.execute("PRAGMA user_version").fetchone()[0]))
+    finally:
+        conn.close()
+except Exception:
+    print(-1)
+' "${DB_PATH}" 2>/dev/null || echo -1
+    )"
+    if [ "${LIVE_SCHEMA_VERSION}" -lt 0 ] || [ "${LIVE_SCHEMA_VERSION}" -gt "${BACKUP_SCHEMA_VERSION}" ]; then
+      echo "==> Database schema changed during failed release (${LIVE_SCHEMA_VERSION} vs backup ${BACKUP_SCHEMA_VERSION}); restoring pre-deploy backup..." >&2
+      rm -f "${DB_PATH}-wal" "${DB_PATH}-shm"
+      install -m 600 "${BACKUP_PATH}" "${DB_PATH}.rollback"
+      own_path "${DB_PATH}.rollback"
+      mv -f "${DB_PATH}.rollback" "${DB_PATH}"
+    fi
+  fi
   if [ -n "${PREV_CURRENT}" ]; then
     ln -sfn "${PREV_CURRENT}" "${CURRENT_LINK}.rollback"
     mv -Tf "${CURRENT_LINK}.rollback" "${CURRENT_LINK}"
