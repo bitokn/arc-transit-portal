@@ -6,10 +6,11 @@ import csv
 import datetime as dt
 import io
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from app.db import Database, make_raw_tap_key
+from app.ride_rules import InvalidEdit
 from app.transit import is_suspicious_stop, normalize_stop_name
 
 
@@ -22,7 +23,7 @@ class ImportStats:
     flagged_incomplete: int = 0
     flagged_review: int = 0
     corrections_applied: int = 0
-    errors: list[str] | None = None
+    errors: list[str] = field(default_factory=list)  # lines that could not be used, and why
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -33,7 +34,7 @@ class ImportStats:
             "flagged_incomplete": self.flagged_incomplete,
             "flagged_review": self.flagged_review,
             "corrections_applied": self.corrections_applied,
-            "errors": self.errors or [],
+            "errors": self.errors,
         }
 
 
@@ -62,8 +63,7 @@ def _import_row(db: Database, user_id: int, row: dict[str, str], stats: ImportSt
     try:
         start_dt = dt.datetime.fromisoformat(start_str)
     except ValueError:
-        if stats.errors is not None:
-            stats.errors.append(f"Invalid Start Time '{start_str}'")
+        stats.errors.append(f"Invalid Start Time '{start_str}'")
         return
 
     start_iso = start_dt.isoformat(timespec="seconds")
@@ -140,7 +140,7 @@ def _import_row(db: Database, user_id: int, row: dict[str, str], stats: ImportSt
 
 def import_legacy_bundle_json(db: Database, user_id: int, raw_bytes: bytes) -> ImportStats:
     """Imports the bundled bus-tracking-legacy-month-data.json export."""
-    stats = ImportStats(errors=[])
+    stats = ImportStats()
     payload = json.loads(raw_bytes.decode("utf-8-sig"))
     files = payload.get("files", [])
     if not isinstance(files, list):
@@ -162,7 +162,7 @@ def import_legacy_bundle_json(db: Database, user_id: int, raw_bytes: bytes) -> I
 
 def import_legacy_month_csv(db: Database, user_id: int, raw_bytes: bytes) -> ImportStats:
     """Imports a single legacy YYYY_MM*.csv month file."""
-    stats = ImportStats(files_processed=1, errors=[])
+    stats = ImportStats(files_processed=1)
     text = raw_bytes.decode("utf-8-sig", errors="replace")
     reader = csv.DictReader(io.StringIO(text))
     with db.batch():
@@ -173,7 +173,7 @@ def import_legacy_month_csv(db: Database, user_id: int, raw_bytes: bytes) -> Imp
 
 def import_corrections_csv(db: Database, user_id: int, raw_bytes: bytes) -> ImportStats:
     """Applies legacy corrections.csv rows directly onto matching rides in SQLite."""
-    stats = ImportStats(files_processed=1, errors=[])
+    stats = ImportStats(files_processed=1)
     text = raw_bytes.decode("utf-8-sig", errors="replace")
     reader = csv.DictReader(io.StringIO(text))
     with db.batch():
@@ -186,44 +186,28 @@ def import_corrections_csv(db: Database, user_id: int, raw_bytes: bytes) -> Impo
             try:
                 parsed_time = dt.datetime.fromisoformat(match_time).replace(second=0, microsecond=0)
             except ValueError:
-                if stats.errors is not None:
-                    stats.errors.append(f"Line {line_no}: invalid match_start_time '{match_time}'")
+                stats.errors.append(f"Line {line_no}: invalid match_start_time '{match_time}'")
                 continue
 
             minute_prefix = parsed_time.isoformat(timespec="minutes")
             ride = db.find_ride_by_raw_entry_and_minute(user_id, match_stop, minute_prefix)
             if not ride:
+                stats.errors.append(f"Line {line_no}: no ride from {match_stop} at {match_time}")
                 continue
 
-            route = _clean(row.get("route"))
-            note = _clean(row.get("note"))
-            if route.upper() == "DELETE":
-                db.soft_delete_ride(user_id, ride["id"], note=note)
+            if _clean(row.get("route")).upper() == "DELETE":
+                db.soft_delete_ride(user_id, ride["id"], note=_clean(row.get("note")))
                 stats.corrections_applied += 1
                 continue
 
-            start_override = _clean(row.get("start_time")) or None
-            end_override = _clean(row.get("end_time")) or None
-            if start_override:
-                start_override = dt.datetime.fromisoformat(start_override).isoformat(timespec="seconds")
-            if end_override:
-                end_override = dt.datetime.fromisoformat(end_override).isoformat(timespec="seconds")
-
-            db.update_ride(
-                user_id,
-                ride["id"],
-                route=route or None,
-                direction=_clean(row.get("direction")) or None,
-                entry_stop=_clean(row.get("entry_stop")) or None,
-                exit_stop=_clean(row.get("exit_stop")) or None,
-                start_time=start_override,
-                end_time=end_override,
-                is_guessed=False,
-                status="confirmed",
-                note=note or None,
-                clear_candidates=True,
-                clear_review_reason=True,
-                mark_manual=True,
-            )
+            names = ("route", "direction", "entry_stop", "exit_stop", "start_time", "end_time", "note")
+            changes = {name: _clean(row.get(name)) for name in names if _clean(row.get(name))}
+            try:
+                db.update_ride(
+                    user_id, ride["id"], changes | {"is_guessed": False, "status": "confirmed"}
+                )
+            except InvalidEdit as exc:
+                stats.errors.append(f"Line {line_no}: {exc}")
+                continue
             stats.corrections_applied += 1
     return stats

@@ -146,7 +146,7 @@ def compute_default_fetch_range(
         if latest is None:
             start = today - dt.timedelta(days=14)
         else:
-            start = latest - FETCH_MARGIN
+            start = min(latest, today) - FETCH_MARGIN
     else:
         start = date_from
 

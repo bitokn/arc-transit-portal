@@ -618,6 +618,30 @@ $("clear-data-btn").addEventListener("click", () => {
   showToast(cleared ? "Cleared browser ride data." : "This browser refused to clear its saved data.");
 });
 
+/** Throws an Error written for the user when the action makes no sense for this ride. */
+function runRideAction(action, rideId, actionEl) {
+  const { ledger, patterns } = uiState;
+  if (action === "pick-route") {
+    const rt = actionEl.getAttribute("data-route");
+    const dr = actionEl.getAttribute("data-dir");
+    disambiguateRide(ledger, rideId, rt, dr, patterns);
+    commit(`Confirmed ${rt} (${dr}).`);
+  } else if (action === "apply-suggestion") {
+    const updated = applyExitSuggestion(ledger, rideId, patterns);
+    if (updated) {
+      commit(`Applied ${updated.route} (${updated.direction}) → ${updated.exit_stop}.`);
+    }
+  } else if (action === "edit-ride") {
+    openRideModal(rideId);
+  } else if (action === "delete-ride") {
+    softDeleteRide(ledger, rideId, "Deleted from review queue", patterns);
+    commit("Phantom tap deleted (protected across re-uploads).");
+  } else if (action === "restore-ride") {
+    restoreRide(ledger, rideId, patterns);
+    commit("Ride restored.");
+  }
+}
+
 document.addEventListener("click", (e) => {
   const filterBtn = e.target.closest("[data-filter-key]");
   if (filterBtn) {
@@ -632,24 +656,10 @@ document.addEventListener("click", (e) => {
   const action = actionEl.getAttribute("data-action");
   const rideId = Number(actionEl.getAttribute("data-ride-id"));
 
-  if (action === "pick-route") {
-    const rt = actionEl.getAttribute("data-route");
-    const dr = actionEl.getAttribute("data-dir");
-    disambiguateRide(uiState.ledger, rideId, rt, dr, uiState.patterns);
-    commit(`Confirmed ${rt} (${dr}).`);
-  } else if (action === "apply-suggestion") {
-    const updated = applyExitSuggestion(uiState.ledger, rideId, uiState.patterns);
-    if (updated) {
-      commit(`Applied ${updated.route} (${updated.direction}) → ${updated.exit_stop}.`);
-    }
-  } else if (action === "edit-ride") {
-    openRideModal(rideId);
-  } else if (action === "delete-ride") {
-    softDeleteRide(uiState.ledger, rideId, "Deleted from review queue", uiState.patterns);
-    commit("Phantom tap deleted (protected across re-uploads).");
-  } else if (action === "restore-ride") {
-    restoreRide(uiState.ledger, rideId, uiState.patterns);
-    commit("Ride restored.");
+  try {
+    runRideAction(action, rideId, actionEl);
+  } catch (err) {
+    showToast(err.message);
   }
 });
 
@@ -735,33 +745,22 @@ $("modal-cancel-btn").addEventListener("click", () => $("ride-modal").close());
 $("ride-edit-form").addEventListener("submit", (e) => {
   e.preventDefault();
   const rideId = Number($("edit-ride-id").value);
-  const startVal = $("edit-start-time").value.trim();
-  const endVal = $("edit-end-time").value.trim();
-  const isoRe = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2})?$/;
-  if (!isoRe.test(startVal)) {
-    showToast("Invalid Start Time. Use YYYY-MM-DDTHH:MM:SS.");
+  const changes = {
+    route: $("edit-route").value,
+    direction: $("edit-direction").value,
+    entry_stop: $("edit-entry-stop").value,
+    exit_stop: $("edit-exit-stop").value,
+    start_time: $("edit-start-time").value,
+    end_time: $("edit-end-time").value,
+    note: $("edit-note").value,
+    status: "confirmed",
+  };
+  try {
+    updateRide(uiState.ledger, rideId, changes, uiState.patterns);
+  } catch (err) {
+    showToast(err.message);
     return;
   }
-  if (endVal && !isoRe.test(endVal)) {
-    showToast("Invalid End Time. Use YYYY-MM-DDTHH:MM:SS.");
-    return;
-  }
-
-  updateRide(
-    uiState.ledger,
-    rideId,
-    {
-      route: $("edit-route").value,
-      direction: $("edit-direction").value,
-      entry_stop: $("edit-entry-stop").value,
-      exit_stop: $("edit-exit-stop").value || null,
-      start_time: startVal.replace(" ", "T"),
-      end_time: endVal ? endVal.replace(" ", "T") : null,
-      note: $("edit-note").value.trim(),
-      status: "confirmed",
-    },
-    uiState.patterns
-  );
   $("ride-modal").close();
   commit("Ride saved locally.");
 });

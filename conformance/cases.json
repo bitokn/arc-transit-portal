@@ -406,6 +406,24 @@
       ]
     },
     {
+      "name": "a suggestion counts from the corrected start time",
+      "steps": [
+        {"import": [
+          "Jan-14-2030,09:50 AM,Usage,Pass Use On Exit,University Transit Centre Bay B,ETS,ETS Local,Pass,,",
+          "Jan-14-2030,09:30 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,"
+        ]},
+        {"import": [
+          "Jan-15-2030,09:30 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,"
+        ]},
+        {"edit": "2030-01-15T09:30:00", "set": {"start_time": "2030-01-15T10:30:00"}},
+        {"accept_suggestion": "2030-01-15T09:30:00"}
+      ],
+      "rides": [
+        {"raw_entry_time": "2030-01-14T09:30:00", "status": "confirmed", "route": "5"},
+        {"raw_entry_time": "2030-01-15T09:30:00", "start_time": "2030-01-15T10:30:00", "end_time": "2030-01-15T10:50:00", "duration_seconds": 1200, "status": "confirmed"}
+      ]
+    },
+    {
       "name": "the real exit tap replaces an accepted guess",
       "steps": [
         {"import": [
@@ -676,7 +694,6 @@
     },
     {
       "name": "a ride without a route is never confirmed, and keeps the note",
-      "known_gap": {"python": "confirms it", "js": "confirms it"},
       "steps": [
         {"import": [
           "Jan-15-2030,08:58 AM,Usage,Pass Use On Exit,Nowhere Road,ETS,ETS Local,Pass,,",
@@ -689,8 +706,79 @@
       ]
     },
     {
+      "name": "a note on a shared corridor keeps the route choices",
+      "steps": [
+        {"import": [
+          "Jan-15-2030,09:20 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-15-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,"
+        ]},
+        {"edit": "2030-01-15T09:05:00", "set": {"route": null, "note": "ask the driver", "status": "confirmed"}}
+      ],
+      "rides": [
+        {"raw_entry_time": "2030-01-15T09:05:00", "status": "needs_disambiguation", "candidates": ["7 (West Edm Mall)", "901 (West Edm Mall)"], "note": "ask the driver"}
+      ]
+    },
+    {
+      "name": "a note alone changes nothing else",
+      "steps": [
+        {"import": [
+          "Jan-15-2030,09:30 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,"
+        ]},
+        {"edit": "2030-01-15T09:30:00", "set": {"note": "lost my card"}}
+      ],
+      "rides": [
+        {"raw_entry_time": "2030-01-15T09:30:00", "status": "incomplete", "review_reason": "missing_exit_tap", "route": null, "note": "lost my card"}
+      ]
+    },
+    {
+      "name": "giving the route settles a ride",
+      "steps": [
+        {"import": [
+          "Jan-15-2030,08:58 AM,Usage,Pass Use On Exit,Nowhere Road,ETS,ETS Local,Pass,,",
+          "Jan-15-2030,08:45 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,"
+        ]},
+        {"edit": "2030-01-15T08:45:00", "set": {"route": "X9", "direction": "Downtown"}}
+      ],
+      "rides": [
+        {"raw_entry_time": "2030-01-15T08:45:00", "route": "X9", "status": "confirmed", "review_reason": null}
+      ]
+    },
+    {
+      "name": "a ride can be confirmed without an exit",
+      "steps": [
+        {"import": [
+          "Jan-15-2030,09:30 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,"
+        ]},
+        {"edit": "2030-01-15T09:30:00", "set": {"route": "5", "direction": "Coliseum", "status": "confirmed"}}
+      ],
+      "rides": [
+        {"raw_entry_time": "2030-01-15T09:30:00", "status": "confirmed", "route": "5", "exit_stop": null, "duration_seconds": null}
+      ]
+    },
+    {
+      "name": "an accepted guess that a person corrects is no longer a guess",
+      "steps": [
+        {"import": [
+          "Jan-14-2030,09:50 AM,Usage,Pass Use On Exit,University Transit Centre Bay B,ETS,ETS Local,Pass,,",
+          "Jan-14-2030,09:30 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,"
+        ]},
+        {"import": [
+          "Jan-15-2030,09:30 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,"
+        ]},
+        {"accept_suggestion": "2030-01-15T09:30:00"},
+        {"edit": "2030-01-15T09:30:00", "set": {"exit_stop": "Loop Mid Stop", "end_time": "2030-01-15 09:55", "status": "confirmed"}},
+        {"import": [
+          "Jan-15-2030,09:42 AM,Usage,Pass Use On Exit,107 Street & Jasper Avenue,ETS,ETS Local,Pass,,",
+          "Jan-15-2030,09:30 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,"
+        ]}
+      ],
+      "rides": [
+        {"raw_entry_time": "2030-01-14T09:30:00", "status": "confirmed", "route": "5"},
+        {"raw_entry_time": "2030-01-15T09:30:00", "route": "5", "exit_stop": "Loop Mid Stop", "end_time": "2030-01-15T09:55:00", "duration_seconds": 1500, "is_guessed": false, "status": "confirmed"}
+      ]
+    },
+    {
       "name": "clearing the exit clears the end and the duration",
-      "known_gap": {"python": "ignores cleared fields"},
       "steps": [
         {"import": [
           "Jan-15-2030,08:58 AM,Usage,Pass Use On Exit,107 Street & Jasper Avenue,ETS,ETS Local,Pass,,",
@@ -704,7 +792,6 @@
     },
     {
       "name": "an end before the start is refused",
-      "known_gap": {"python": "saves it", "js": "saves it"},
       "steps": [
         {"import": [
           "Jan-15-2030,08:58 AM,Usage,Pass Use On Exit,107 Street & Jasper Avenue,ETS,ETS Local,Pass,,",
@@ -717,8 +804,20 @@
       ]
     },
     {
+      "name": "a ride keeps its entry stop",
+      "steps": [
+        {"import": [
+          "Jan-15-2030,08:58 AM,Usage,Pass Use On Exit,107 Street & Jasper Avenue,ETS,ETS Local,Pass,,",
+          "Jan-15-2030,08:45 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,"
+        ]},
+        {"edit": "2030-01-15T08:45:00", "set": {"entry_stop": " ", "status": "confirmed"}, "result": "error"}
+      ],
+      "rides": [
+        {"raw_entry_time": "2030-01-15T08:45:00", "entry_stop": "124 Street & 109A Avenue", "exit_stop": "107 Street & Jasper Avenue", "start_time": "2030-01-15T08:45:00", "end_time": "2030-01-15T08:58:00", "duration_seconds": 780, "route": "5", "direction": "Coliseum", "status": "confirmed", "review_reason": null}
+      ]
+    },
+    {
       "name": "a start time with an offset is refused",
-      "known_gap": {"python": "saves it", "js": "saves it"},
       "steps": [
         {"import": [
           "Jan-15-2030,08:58 AM,Usage,Pass Use On Exit,107 Street & Jasper Avenue,ETS,ETS Local,Pass,,",
@@ -731,8 +830,20 @@
       ]
     },
     {
+      "name": "a day that does not exist is refused",
+      "steps": [
+        {"import": [
+          "Jan-15-2030,08:58 AM,Usage,Pass Use On Exit,107 Street & Jasper Avenue,ETS,ETS Local,Pass,,",
+          "Jan-15-2030,08:45 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,"
+        ]},
+        {"edit": "2030-01-15T08:45:00", "set": {"end_time": "2030-02-30T08:58", "status": "confirmed"}, "result": "error"}
+      ],
+      "rides": [
+        {"raw_entry_time": "2030-01-15T08:45:00", "entry_stop": "124 Street & 109A Avenue", "exit_stop": "107 Street & Jasper Avenue", "start_time": "2030-01-15T08:45:00", "end_time": "2030-01-15T08:58:00", "duration_seconds": 780, "route": "5", "direction": "Coliseum", "status": "confirmed", "review_reason": null}
+      ]
+    },
+    {
       "name": "a start time without a time of day is refused",
-      "known_gap": {"python": "saves it", "js": "saves it"},
       "steps": [
         {"import": [
           "Jan-15-2030,08:58 AM,Usage,Pass Use On Exit,107 Street & Jasper Avenue,ETS,ETS Local,Pass,,",

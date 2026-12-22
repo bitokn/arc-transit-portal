@@ -4,7 +4,7 @@
  */
 
 import { HistoricalAnalyzer } from "./analyzer.js";
-import { pairTaps, parseArcCsvText, parseIsoLocal } from "./arc_csv.js";
+import { addSecondsToIsoLocal, pairTaps, parseArcCsvText, parseIsoLocal } from "./arc_csv.js";
 import {
   findMatchingRoutes,
   inferMissingTapFromPatterns,
@@ -205,16 +205,68 @@ export function classifyPairedTap(
 
 /* --- Rules for changing a stored ride. Same rules as app/ride_rules.py; see conformance/. --- */
 
+/** Null if the ride has no end, or a time that an older version should not have saved. */
 function secondsBetween(startIso, endIso) {
-  return endIso ? parseIsoLocal(endIso).epochSec - parseIsoLocal(startIso).epochSec : null;
+  const [start, end] = [parseIsoLocal(startIso), parseIsoLocal(endIso)];
+  return start && end ? end.epochSec - start.epochSec : null;
 }
 
 /** The status a ride has when nobody has just confirmed or deleted it. */
 function statusFromData(ride) {
   if (ride.review_reason === "multiple_routes") return "needs_disambiguation";
-  if (["missing_exit_tap", "missing_tap_fare"].includes(ride.review_reason)) return "incomplete";
-  if (ride.route) return "confirmed";
-  return ride.exit_stop ? "needs_review" : "incomplete";
+  const noExitTap = ["missing_exit_tap", "missing_tap_fare"].includes(ride.review_reason);
+  if (!ride.exit_stop && (noExitTap || !ride.route)) return "incomplete";
+  return ride.route ? "confirmed" : "needs_review";
+}
+
+const LOCAL_TIME = /^\d{4}-\d\d-\d\d[T ]([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/;
+
+/** Rides are in Edmonton time without an offset. One time with an offset breaks comparisons. */
+function localTime(field, text) {
+  const parsed = LOCAL_TIME.test(text) ? parseIsoLocal(text) : null;
+  if (!parsed) throw new Error(`The ${field.replace("_", " ")} must look like 2030-01-15T08:45.`);
+  return parsed.iso;
+}
+
+/**
+ * The ride with a person's changes. Fields left out stay as they are; null or "" clears one.
+ * Giving a route confirms the ride unless another status is asked for. Without a route it cannot
+ * be confirmed: it stays in the review queue. Throws an Error written for the user.
+ */
+function edited(ride, changes) {
+  const result = { ...ride, is_manually_edited: true };
+  if (changes.route) result.status = "confirmed";
+  for (const [field, value] of Object.entries(changes)) {
+    if (field === "status" || field === "is_guessed") {
+      result[field] = value;
+      continue;
+    }
+    const text = String(value ?? "").trim();
+    result[field] = field === "note" ? text : text || null;
+  }
+
+  if (!result.entry_stop || !result.start_time) {
+    throw new Error("A ride needs an entry stop and a start time.");
+  }
+  for (const field of ["start_time", "end_time"]) {
+    if (result[field]) result[field] = localTime(field, result[field]);
+  }
+  result.duration_seconds = secondsBetween(result.start_time, result.end_time);
+  if (result.duration_seconds < 0) throw new Error("The end time is before the start time.");
+
+  const trip = ["route", "direction", "exit_stop", "end_time"];
+  if (!("is_guessed" in changes) && trip.some((field) => result[field] !== ride[field])) {
+    result.is_guessed = false; // no longer the suggestion, but what a person says
+  }
+
+  if (result.status === "confirmed") {
+    if (result.route) {
+      Object.assign(result, { review_reason: null, candidate_routes: [], suggested_exit: null });
+    } else {
+      result.status = statusFromData(result);
+    }
+  }
+  return result;
 }
 
 /**
@@ -532,69 +584,23 @@ function countByStatus(rides, statuses) {
 }
 
 export function disambiguateRide(ledger, rideId, route, direction, patterns = null) {
-  const ride = ledger.rides.find((r) => r.id === rideId);
-  if (!ride) return null;
-  ride.route = String(route || "").trim() || null;
-  ride.direction = String(direction || "").trim() || null;
-  ride.status = "confirmed";
-  ride.candidate_routes = [];
-  ride.review_reason = null;
-  ride.is_manually_edited = true;
-  refreshQueueAnalysis(ledger, patterns);
-  return ride;
+  return updateRide(ledger, rideId, { route, direction, status: "confirmed" }, patterns);
 }
 
 export function applyExitSuggestion(ledger, rideId, patterns = null) {
   const ride = ledger.rides.find((r) => r.id === rideId);
-  if (!ride || !ride.suggested_exit) return null;
-  const sugg = ride.suggested_exit;
-  ride.route = sugg.route;
-  ride.direction = sugg.direction;
-  ride.exit_stop = sugg.exit_stop;
-  ride.end_time = sugg.end_time;
-  ride.duration_seconds = sugg.duration_seconds;
-  ride.is_guessed = true;
-  ride.status = "confirmed";
-  ride.candidate_routes = [];
-  ride.suggested_exit = null;
-  ride.review_reason = null;
-  ride.is_manually_edited = true;
-  refreshQueueAnalysis(ledger, patterns);
-  return ride;
+  if (!ride?.suggested_exit) return null;
+  const { route, direction, exit_stop, duration_seconds } = ride.suggested_exit;
+  const end_time = addSecondsToIsoLocal(ride.start_time, duration_seconds); // start may be corrected
+  const changes = { route, direction, exit_stop, end_time, is_guessed: true, status: "confirmed" };
+  return updateRide(ledger, rideId, changes, patterns);
 }
 
-export function updateRide(ledger, rideId, patch, patterns = null) {
+/** Applies what a person changed; see edited(). Throws if the changes make no sense. */
+export function updateRide(ledger, rideId, changes, patterns = null) {
   const ride = ledger.rides.find((r) => r.id === rideId);
   if (!ride) return null;
-
-  if ("route" in patch) ride.route = patch.route ? String(patch.route).trim() : null;
-  if ("direction" in patch) ride.direction = patch.direction ? String(patch.direction).trim() : null;
-  if ("entry_stop" in patch && patch.entry_stop) ride.entry_stop = String(patch.entry_stop).trim();
-  if ("exit_stop" in patch) ride.exit_stop = patch.exit_stop ? String(patch.exit_stop).trim() : null;
-  if ("start_time" in patch && patch.start_time) ride.start_time = String(patch.start_time).trim();
-  if ("end_time" in patch) ride.end_time = patch.end_time ? String(patch.end_time).trim() : null;
-  if ("note" in patch && patch.note !== undefined) ride.note = String(patch.note);
-  if ("is_guessed" in patch && patch.is_guessed !== undefined) {
-    ride.is_guessed = Boolean(patch.is_guessed);
-  }
-
-  if (ride.start_time && ride.end_time) {
-    const sdt = parseIsoLocal(ride.start_time);
-    const edt = parseIsoLocal(ride.end_time);
-    if (sdt && edt) {
-      ride.duration_seconds = edt.epochSec - sdt.epochSec;
-    }
-  } else if (!ride.end_time) {
-    ride.duration_seconds = null;
-  }
-
-  ride.status = patch.status || "confirmed";
-  if (ride.status === "confirmed") {
-    ride.candidate_routes = [];
-    ride.suggested_exit = null;
-    ride.review_reason = null;
-  }
-  ride.is_manually_edited = true;
+  Object.assign(ride, edited(ride, changes));
   refreshQueueAnalysis(ledger, patterns);
   return ride;
 }

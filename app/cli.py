@@ -67,7 +67,9 @@ def main(argv: list[str] | None = None) -> int:
             f"({stats.skipped_duplicates} skipped, {stats.flagged_incomplete} incomplete, "
             f"{stats.flagged_review} review, {stats.corrections_applied} corrections)."
         )
-        return 0
+        for error in stats.errors:
+            print(f"Skipped: {error}")
+        return 1 if stats.errors else 0
 
     if args.command == "render-png":
         payload = build_month_calendar_payload(db, user["id"], args.year, args.month)

@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
-from app.ride_rules import status_from_data
+from app.ride_rules import edited, status_from_data
 from app.transit import normalize_stop_name
 
 
@@ -436,99 +436,12 @@ class Database:
             return _row_to_ride_dict(row)
 
     def update_ride(
-        self,
-        user_id: int,
-        ride_id: int,
-        *,
-        route: str | None = None,
-        direction: str | None = None,
-        entry_stop: str | None = None,
-        exit_stop: str | None = None,
-        start_time: str | None = None,
-        end_time: str | None = None,
-        is_guessed: bool | None = None,
-        status: str | None = None,
-        note: str | None = None,
-        clear_candidates: bool = False,
-        clear_review_reason: bool = False,
-        mark_manual: bool = True,
+        self, user_id: int, ride_id: int, changes: dict[str, Any]
     ) -> dict[str, Any] | None:
-        existing = self.get_ride(user_id, ride_id)
-        if not existing:
-            return None
-
-        new_route = existing["route"] if route is None else route
-        new_dir = existing["direction"] if direction is None else direction
-        new_entry = existing["entry_stop"] if entry_stop is None else entry_stop
-        new_exit = existing["exit_stop"] if exit_stop is None else exit_stop
-        new_start = existing["start_time"] if start_time is None else start_time
-        new_end = existing["end_time"] if end_time is None else end_time
-        new_guessed = existing["is_guessed"] if is_guessed is None else is_guessed
-        new_status = existing["status"] if status is None else status
-        new_note = existing["note"] if note is None else note
-
-        duration_seconds = existing["duration_seconds"]
-        if new_start and new_end:
-            try:
-                sdt = dt.datetime.fromisoformat(new_start)
-                edt = dt.datetime.fromisoformat(new_end)
-                duration_seconds = int((edt - sdt).total_seconds())
-            except ValueError:
-                pass
-        elif new_end is None:
-            duration_seconds = None
-
-        candidates_json = (
-            None
-            if clear_candidates
-            else existing.get("candidate_routes_json")
-        )
-        review_reason = None if clear_review_reason else existing.get("review_reason")
-        manual_flag = 1 if (mark_manual or existing["is_manually_edited"]) else 0
-
-        with self.connection() as conn:
-            conn.execute(
-                """
-                UPDATE rides
-                SET route = ?,
-                    direction = ?,
-                    entry_stop = ?,
-                    exit_stop = ?,
-                    start_time = ?,
-                    end_time = ?,
-                    duration_seconds = ?,
-                    is_guessed = ?,
-                    status = ?,
-                    candidate_routes_json = ?,
-                    review_reason = ?,
-                    note = ?,
-                    is_manually_edited = ?,
-                    updated_at = ?
-                WHERE user_id = ? AND id = ?
-                """,
-                (
-                    new_route,
-                    new_dir,
-                    new_entry,
-                    new_exit,
-                    new_start,
-                    new_end,
-                    duration_seconds,
-                    1 if new_guessed else 0,
-                    new_status,
-                    candidates_json,
-                    review_reason,
-                    new_note,
-                    manual_flag,
-                    utc_now_iso(),
-                    user_id,
-                    ride_id,
-                ),
-            )
-            row = conn.execute(
-                "SELECT * FROM rides WHERE user_id = ? AND id = ?", (user_id, ride_id)
-            ).fetchone()
-            return _row_to_ride_dict(row)
+        """Applies what a person changed; see ride_rules.edited. Raises InvalidEdit."""
+        with self.batch():
+            ride = self.get_ride(user_id, ride_id)
+            return self.save_ride(edited(ride, changes)) if ride else None
 
     def soft_delete_ride(
         self, user_id: int, ride_id: int, note: str = ""
@@ -611,21 +524,17 @@ class Database:
             return [dict(r) for r in rows]
 
     def latest_ride_date(self, user_id: int) -> dt.date | None:
+        """The day of the newest entry tap, as Arc recorded it. An edited time does not count."""
         with self.connection() as conn:
             row = conn.execute(
                 """
-                SELECT MAX(start_time) AS max_start
+                SELECT MAX(raw_entry_time) AS newest
                 FROM rides
                 WHERE user_id = ? AND status != 'deleted'
                 """,
                 (user_id,),
             ).fetchone()
-            if not row or not row["max_start"]:
-                return None
-            try:
-                return dt.datetime.fromisoformat(row["max_start"]).date()
-            except ValueError:
-                return None
+            return dt.date.fromisoformat(row["newest"][:10]) if row["newest"] else None
 
     def list_rides_in_date_window(
         self, user_id: int, start_date: dt.date, end_date: dt.date

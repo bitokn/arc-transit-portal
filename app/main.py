@@ -15,10 +15,10 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from html import escape
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
-from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -43,6 +43,7 @@ from app.limits import (
     BodyLimitMiddleware,
     read_upload,
 )
+from app.ride_rules import InvalidEdit
 from app.sync_service import (
     check_myarc_cooldown,
     clear_myarc_cooldown,
@@ -83,6 +84,8 @@ class DisambiguateRequest(BaseModel):
 
 
 class RidePatchRequest(BaseModel):
+    """Only the fields that are sent change. Null or "" clears one."""
+
     route: str | None = None
     direction: str | None = None
     entry_stop: str | None = None
@@ -90,7 +93,9 @@ class RidePatchRequest(BaseModel):
     start_time: str | None = None
     end_time: str | None = None
     note: str | None = None
-    status: str | None = None
+    status: (
+        Literal["confirmed", "needs_disambiguation", "needs_review", "incomplete", "deleted"] | None
+    ) = None
 
 
 class DeleteRideRequest(BaseModel):
@@ -193,6 +198,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         default=MAX_OTHER_BODY_BYTES,
         by_path=dict.fromkeys(upload_paths, MAX_UPLOAD_BYTES + FORM_OVERHEAD_BYTES),
     )
+
+    @app.exception_handler(InvalidEdit)
+    def refuse_edit(_request: Request, exc: InvalidEdit) -> JSONResponse:
+        return JSONResponse({"detail": str(exc)}, status_code=422)
+
     app.state.settings = cfg
     app.state.db = db
     app.state.auth = auth
@@ -626,12 +636,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         updated = db.update_ride(
             user["id"],
             ride_id,
-            route=body.route.strip(),
-            direction=body.direction.strip(),
-            status="confirmed",
-            clear_candidates=True,
-            clear_review_reason=True,
-            mark_manual=True,
+            {"route": body.route, "direction": body.direction, "status": "confirmed"},
         )
         if not updated:
             raise HTTPException(status_code=404, detail="Ride not found.")
@@ -648,18 +653,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         sugg = ride.get("suggested_exit")
         if not sugg:
             raise HTTPException(status_code=400, detail="No exit suggestion available for this ride.")
+        start = dt.datetime.fromisoformat(ride["start_time"])  # may have been corrected since
         updated = db.update_ride(
             user["id"],
             ride_id,
-            route=sugg["route"],
-            direction=sugg["direction"],
-            exit_stop=sugg["exit_stop"],
-            end_time=sugg["end_time"],
-            is_guessed=True,
-            status="confirmed",
-            clear_candidates=True,
-            clear_review_reason=True,
-            mark_manual=True,
+            {
+                "route": sugg["route"],
+                "direction": sugg["direction"],
+                "exit_stop": sugg["exit_stop"],
+                "end_time": (start + dt.timedelta(seconds=sugg["duration_seconds"])).isoformat(),
+                "is_guessed": True,
+                "status": "confirmed",
+            },
         )
         return {"ride": updated}
 
@@ -669,34 +674,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         body: RidePatchRequest,
         user: dict[str, Any] = Depends(current_user),
     ) -> dict[str, Any]:
-        valid_statuses = {None, "confirmed", "needs_disambiguation", "needs_review", "incomplete", "deleted"}
-        if body.status not in valid_statuses:
-            raise HTTPException(status_code=400, detail=f"Invalid status '{body.status}'.")
-
-        for field_name, val in (("start_time", body.start_time), ("end_time", body.end_time)):
-            if val:
-                try:
-                    dt.datetime.fromisoformat(val)
-                except ValueError as exc:
-                    raise HTTPException(
-                        status_code=400, detail=f"Invalid {field_name}: '{val}'"
-                    ) from exc
-
-        updated = db.update_ride(
-            user["id"],
-            ride_id,
-            route=body.route.strip() if body.route is not None else None,
-            direction=body.direction.strip() if body.direction is not None else None,
-            entry_stop=body.entry_stop.strip() if body.entry_stop is not None else None,
-            exit_stop=body.exit_stop.strip() if body.exit_stop is not None else None,
-            start_time=body.start_time,
-            end_time=body.end_time,
-            note=body.note,
-            status=body.status or "confirmed",
-            clear_candidates=(body.status in {None, "confirmed"}),
-            clear_review_reason=(body.status in {None, "confirmed"}),
-            mark_manual=True,
-        )
+        changes = body.model_dump(exclude_unset=True)
+        if changes.get("status", "") is None:
+            del changes["status"]
+        updated = db.update_ride(user["id"], ride_id, changes)
         if not updated:
             raise HTTPException(status_code=404, detail="Ride not found.")
         return {"ride": updated}
@@ -825,6 +806,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 f"{stats.skipped_duplicates} duplicates skipped, "
                 f"{stats.flagged_incomplete} incomplete, {stats.flagged_review} need review"
                 + (f", {stats.corrections_applied} corrections applied" if stats.corrections_applied else "")
+                + "".join(f"\nSkipped: {error}" for error in stats.errors)
             )
             run = db.finish_sync_run(
                 run_id,
