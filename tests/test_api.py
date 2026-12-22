@@ -117,3 +117,35 @@ def test_full_portal_workflow(tmp_path: Path):
     rest_resp = client.post(f"/api/rides/{ambig_id}/restore")
     assert rest_resp.status_code == 200
     assert rest_resp.json()["ride"]["status"] == "confirmed"
+
+
+def test_apply_suggestion_rejects_empty_and_overflowing_start_time(tmp_path: Path):
+    app = _build_test_app(tmp_path, allow_dev_auth=True)
+    client = TestClient(app, raise_server_exceptions=False)
+    assert client.post("/auth/dev-login").status_code == 200
+    db = app.state.db
+    user = db.get_user_by_email("owner@example.com")
+    suggestion = {
+        "route": "5",
+        "direction": "Coliseum",
+        "exit_stop": "107 Street & Jasper Avenue",
+        "duration_seconds": 780,
+    }
+
+    for bad_start in ("", "9999-12-31T23:55:00"):
+        ride = db.insert_ride(
+            user["id"],
+            {
+                "raw_entry_stop": "124 Street & 109A Avenue",
+                "raw_entry_time": bad_start or "2030-01-15T08:45:00",
+                "entry_stop": "124 Street & 109A Avenue",
+                "start_time": bad_start,
+                "status": "incomplete",
+                "review_reason": "missing_exit_tap",
+                "suggested_exit": suggestion,
+            },
+        )
+        resp = client.post(f"/api/rides/{ride['id']}/apply-suggestion")
+        assert resp.status_code == 422, (bad_start, resp.text)
+        assert "start time" in resp.json()["detail"].lower()
+

@@ -536,7 +536,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         sugg = ride.get("suggested_exit")
         if not sugg:
             raise HTTPException(status_code=400, detail="No exit suggestion available for this ride.")
-        start = dt.datetime.fromisoformat(ride["start_time"])  # may have been corrected since
+        try:
+            start = dt.datetime.fromisoformat(ride["start_time"] or "")
+            end_time = (start + dt.timedelta(seconds=sugg["duration_seconds"])).isoformat()
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise InvalidEdit(
+                "This ride's start time is invalid; fix the start time before applying a suggestion."
+            ) from exc
         updated = db.update_ride(
             user["id"],
             ride_id,
@@ -544,7 +550,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "route": sugg["route"],
                 "direction": sugg["direction"],
                 "exit_stop": sugg["exit_stop"],
-                "end_time": (start + dt.timedelta(seconds=sugg["duration_seconds"])).isoformat(),
+                "end_time": end_time,
                 "is_guessed": True,
                 "status": "confirmed",
             },

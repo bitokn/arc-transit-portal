@@ -142,10 +142,16 @@ def refresh_queue_analysis(db: Database, user_id: int) -> None:
                 continue
             fresh = ride
             if ride["status"] == "incomplete":
-                start = dt.datetime.fromisoformat(ride["start_time"])
+                try:
+                    start = dt.datetime.fromisoformat(ride["start_time"] or "")
+                except (TypeError, ValueError):
+                    continue
                 fresh = ride | {"suggested_exit": analyzer.suggest_exit(ride["entry_stop"], start)}
             elif ride["status"] == "needs_disambiguation":
-                start = dt.datetime.fromisoformat(ride["start_time"])
+                try:
+                    start = dt.datetime.fromisoformat(ride["start_time"] or "")
+                except (TypeError, ValueError):
+                    continue
                 ranked = analyzer.rank_candidates(
                     ride["entry_stop"],
                     ride["exit_stop"],
