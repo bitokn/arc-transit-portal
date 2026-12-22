@@ -58,7 +58,7 @@ jobs:
           rm -rf _site
           mkdir -p _site
           cp demo/index.html demo/styles.css demo/.nojekyll _site/
-          cp -r demo/js demo/data _site/
+          cp -r demo/js demo/data demo/fonts _site/
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:

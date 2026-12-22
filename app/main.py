@@ -38,6 +38,7 @@ from app.limits import (
     read_upload,
 )
 from app.ride_rules import InvalidEdit
+from app.security import SecurityHeadersMiddleware
 from app.sync_service import (
     check_myarc_cooldown,
     clear_myarc_cooldown,
@@ -181,6 +182,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         title="Arc Transit Portal",
         description="Private Edmonton Arc Card & ETS GTFS trip reconstruction portal",
         version="1.0.0",
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
     )
     upload_paths = ("/api/sync/upload", "/api/import/legacy")
     app.add_middleware(
@@ -188,6 +192,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         default=MAX_OTHER_BODY_BYTES,
         by_path=dict.fromkeys(upload_paths, MAX_UPLOAD_BYTES + FORM_OVERHEAD_BYTES),
     )
+    app.add_middleware(SecurityHeadersMiddleware, is_https=cfg.is_https)
 
     @app.exception_handler(InvalidEdit)
     def refuse_edit(_request: Request, exc: InvalidEdit) -> JSONResponse:

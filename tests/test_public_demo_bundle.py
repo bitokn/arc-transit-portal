@@ -89,7 +89,7 @@ def test_no_personal_identifiers_or_secrets_in_public_demo_or_tracked_configs():
     ]
 
     for path in files_to_scan:
-        if not path.is_file():
+        if not path.is_file() or path.suffix == ".woff2":
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
         match = combined_re.search(text)
