@@ -29,7 +29,10 @@ Guidelines for anyone (human or agent) maintaining `bitokn/arc-transit-portal`.
 ## Operational & Privacy Rules
 
 - **The owner merges and deploys.** Never push to `main`, deploy to the live VM, or touch the
-  production ledger without explicit go-ahead for that step.
+  production ledger without explicit go-ahead for that step. A merge to `main` does two of these at
+  once: it publishes the public page and updates the server (`.github/workflows/deploy.yml`).
+- **Workflow logs are public.** Never let a workflow print the server's name, address or log, or
+  anything from the ledger (`deploy/from_github.sh` filters what it shows).
 - **Never log in to `myarc.ca` from tests or experiments.** Repeated failed logins can lock the
   owner's real account. Always use mocked HTTP sessions in tests.
 - **No real personal data anywhere.** Never put real Arc exports, ledgers, personal emails, tokens,

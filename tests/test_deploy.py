@@ -13,6 +13,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 from app.db import Database
@@ -200,6 +201,7 @@ def test_install_release_rolls_back_current_unit_and_env_when_health_fails(tmp_p
     assert res.returncode != 0
     assert "Health check failed" in res.stderr
     assert "rolling back" in res.stderr
+    assert "No release answers now" in res.stderr
     calls = systemctl_log.read_text(encoding="utf-8").splitlines()
     assert calls.count("restart bus-tracker") == 2
     assert (app_dir / "current").resolve() == prev_release.resolve()
@@ -207,6 +209,101 @@ def test_install_release_rolls_back_current_unit_and_env_when_health_fails(tmp_p
     assert env_file.read_text(encoding="utf-8") == old_env
     assert not incoming_env.exists()
     assert [p.name for p in (app_dir / "releases").iterdir()] == ["prev-good"]
+
+
+def test_interrupted_update_goes_back_to_the_earlier_release(tmp_path: Path):
+    """A cancelled workflow or a lost connection closes the pipe that the script prints to."""
+    stage = _make_stage(tmp_path)
+    app_dir = tmp_path / "opt"
+    prev_release = app_dir / "releases" / "prev-good"
+    prev_release.mkdir(parents=True)
+    (app_dir / "current").symlink_to(prev_release)
+    (app_dir / ".env").write_text(
+        f"BASE_URL=https://transit.example.com\nAPP_SECRET_KEY={'a' * 48}\n", encoding="utf-8"
+    )
+    unit_dest = tmp_path / "bus-tracker.service"
+    unit_dest.write_text("# previous unit\n", encoding="utf-8")
+
+    interrupted = tmp_path / "interrupted"
+    systemctl_log = tmp_path / "systemctl.log"
+    server, url = _start_health_server()
+    try:
+        env = _base_env(tmp_path, app_dir, url)
+        _make_fake_bin(
+            tmp_path,
+            "fake-systemctl",
+            f'echo "$*" >> "{systemctl_log}"\nuntil [ -e "{interrupted}" ]; do sleep 0.02; done\n',
+        )
+        proc = subprocess.Popen(
+            ["bash", str(INSTALL_SCRIPT), str(stage)],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            if line.startswith("==> Switching"):
+                break
+        proc.stdout.close()
+        interrupted.touch()
+        assert proc.wait(timeout=60) != 0
+    finally:
+        server.shutdown()
+
+    assert (app_dir / "current").resolve() == prev_release.resolve()
+    assert unit_dest.read_text(encoding="utf-8") == "# previous unit\n"
+    assert systemctl_log.read_text(encoding="utf-8").splitlines() == [
+        "daemon-reload",
+        "restart bus-tracker",
+        "stop bus-tracker",
+        "daemon-reload",
+        "restart bus-tracker",
+    ]
+    assert [p.name for p in (app_dir / "releases").iterdir()] == ["prev-good"]
+
+
+def test_backups_stay_for_a_month_even_when_every_merge_deploys(tmp_path: Path):
+    stage = _make_stage(tmp_path)
+    app_dir = tmp_path / "opt"
+    data_dir = app_dir / "data"
+    backups = data_dir / "backups"
+    backups.mkdir(parents=True)
+    Database(data_dir / "bus_tracker.db")
+    (app_dir / ".env").write_text(
+        f"BASE_URL=https://transit.example.com\nAPP_SECRET_KEY={'s' * 48}\nDATA_DIR={data_dir}\n",
+        encoding="utf-8",
+    )
+
+    def deploy_with_backups_of_age(*days: int) -> set[str]:
+        """Names of the earlier backups that are left after one more deploy."""
+        for path in backups.iterdir():
+            path.unlink()
+        for age in days:
+            path = backups / f"bus_tracker-{age}.db"
+            path.touch()
+            os.utime(path, (time.time() - age * 86400,) * 2)
+        server, url = _start_health_server()
+        try:
+            res = subprocess.run(
+                ["bash", str(INSTALL_SCRIPT), str(stage)],
+                env=_base_env(tmp_path, app_dir, url),
+                capture_output=True,
+                text=True,
+            )
+        finally:
+            server.shutdown()
+        assert res.returncode == 0, res.stderr
+        left = {p.name.removeprefix("bus_tracker-").removesuffix(".db") for p in backups.iterdir()}
+        assert len(left & {str(age) for age in days}) == len(left) - 1  # plus the new one
+        return left & {str(age) for age in days}
+
+    # Busy month: everything recent stays, however much it is.
+    assert deploy_with_backups_of_age(0, 1, 2, 3, 4, 5, 29, 32, 90) == {
+        *("0", "1", "2", "3", "4", "5", "29")
+    }
+    # Quiet months: the five newest stay, however old they are.
+    assert deploy_with_backups_of_age(40, 50, 60, 70, 80, 90) == {"40", "50", "60", "70"}
 
 
 def test_update_script_never_copies_env_to_tmp():
@@ -382,7 +479,6 @@ def test_install_release_starts_real_app_with_env_example_relative_paths(tmp_pat
 
 
 def test_rollback_restores_database_backup_after_failed_migration(tmp_path: Path):
-    import time
     import urllib.request
 
     from app.db import CURRENT_SCHEMA_VERSION
@@ -462,6 +558,7 @@ def test_rollback_restores_database_backup_after_failed_migration(tmp_path: Path
             text=True,
         )
         assert r2.returncode != 0
+        assert "The earlier release is running again" in r2.stderr
         assert (app_dir / "current").resolve() == prev_release
 
         # 4. After rollback, the DB must be restored to CURRENT_SCHEMA_VERSION and

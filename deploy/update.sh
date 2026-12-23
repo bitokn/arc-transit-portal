@@ -15,6 +15,7 @@ fi
 
 VM_NAME="${VM_NAME:?Set VM_NAME (in environment or local .env) before running deploy/update.sh}"
 VM_ZONE="${VM_ZONE:-us-central1-a}"
+SSH_KEY_EXPIRATION="${SSH_KEY_EXPIRATION:-}" # set by deploy/from_github.sh, whose key is for one run
 PUSH_ENV=false
 
 for arg in "$@"; do
@@ -39,7 +40,8 @@ REMOTE_ENV_INCOMING=""
 if [ "${PUSH_ENV}" = true ]; then
   echo "==> Streaming local .env over stdin into a root-only file on ${VM_NAME}..."
   REMOTE_ENV_INCOMING="/opt/bus-tracker/.env.incoming"
-  gcloud compute ssh "${VM_NAME}" --zone="${VM_ZONE}" --command="
+  gcloud compute ssh "${VM_NAME}" --zone="${VM_ZONE}" \
+    ${SSH_KEY_EXPIRATION:+--ssh-key-expiration="${SSH_KEY_EXPIRATION}"} --command="
     set -euo pipefail
     sudo mkdir -p /opt/bus-tracker
     sudo install -m 600 -o root -g root /dev/null '${REMOTE_ENV_INCOMING}'
@@ -48,7 +50,8 @@ if [ "${PUSH_ENV}" = true ]; then
 fi
 
 echo "==> Streaming release bundle to ${VM_NAME} (${VM_ZONE}) and installing..."
-gcloud compute ssh "${VM_NAME}" --zone="${VM_ZONE}" --command="
+gcloud compute ssh "${VM_NAME}" --zone="${VM_ZONE}" \
+  ${SSH_KEY_EXPIRATION:+--ssh-key-expiration="${SSH_KEY_EXPIRATION}"} --command="
   set -euo pipefail
   REMOTE_STAGE=\"\$(mktemp -d)\"
   cleanup_remote() {

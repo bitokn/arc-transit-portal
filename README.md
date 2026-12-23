@@ -127,6 +127,26 @@ gcloud compute ssh <your-vm> --zone=us-central1-a \
   > ./bus_tracker.backup.db
 ```
 
+### 4. Deploy Automatically From `main` (Optional)
+
+`.github/workflows/deploy.yml` runs `deploy/update.sh` whenever a merge to `main` changes what is on the server. It tests the code first. If the new version does not answer, the server goes back to the old one and the run fails. You can also start it by hand: **Actions → Deploy Server → Run workflow**.
+
+It does nothing until the repository has these secrets (**Settings → Secrets and variables → Actions**). Use secrets, not variables: everybody can read the logs of a public repository.
+
+| Secret | Value |
+| --- | --- |
+| `VM_NAME` | Name of the VM |
+| `GCP_SERVICE_ACCOUNT` | Email of a Google service account that is only for these deploys |
+| `GCP_WIF_PROVIDER` | Full name of a Workload Identity Federation provider: `projects/…/providers/…` |
+
+The provider lets GitHub sign in without a stored key. Let it accept this one workflow and nothing else:
+
+```
+assertion.repository_owner_id == '<your GitHub user number>' && assertion.workflow_ref == '<owner>/<repo>/.github/workflows/deploy.yml@refs/heads/main'
+```
+
+The service account must be usable through that provider (`roles/iam.workloadIdentityUser`) and needs three roles: `roles/compute.viewer` on the project, `roles/compute.instanceAdmin.v1` on the VM, and `roles/iam.serviceAccountUser` on the VM's own service account. It has sudo on the VM, so whoever can merge to `main` controls the server.
+
 ---
 
 ## Importing Your Legacy History
