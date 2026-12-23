@@ -2,337 +2,372 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Arc Transit Portal — Edmonton ETS Trip Reconstructor &amp; Commute Calendar</title>
-  <meta name="description" content="Reconstruct Edmonton Arc Card CSV tap history into ETS bus and LRT routes, resolve shared corridors and missing tap-offs, and export monthly commute calendars — 100% locally in your browser." />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Arc Transit Portal: your Edmonton bus and train rides on a calendar</title>
+  <meta name="description" content="Choose the transaction history file from myarc.ca and see which ETS bus or train every ride was, on a calendar. It runs in your browser and nothing is uploaded." />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; connect-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; base-uri 'none'; form-action 'none'" />
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Crect width='36' height='36' rx='8' fill='%23003DA5'/%3E%3Ctext x='18' y='23' text-anchor='middle' font-family='system-ui,sans-serif' font-weight='700' font-size='12' fill='%23FFFFFF'%3EETS%3C/text%3E%3C/svg%3E" />
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#0e1218" media="(prefers-color-scheme: dark)" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%23003da5' d='M8 0h16a8 8 0 0 1 8 8v2.4H0V8a8 8 0 0 1 8-8z'/%3E%3Cpath fill='%23ffe119' d='M0 12h32v8H0z'/%3E%3Cpath fill='%23f58231' d='M0 21.6h32V24a8 8 0 0 1-8 8H8a8 8 0 0 1-8-8z'/%3E%3C/svg%3E" />
+  <link rel="apple-touch-icon" href="./data/icon-180.png" />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://bitokn.github.io/arc-transit-portal/" />
+  <meta property="og:title" content="See every bus and train you rode" />
+  <meta property="og:description" content="Your Arc card history as a calendar of Edmonton buses and trains. Your file never leaves your device." />
+  <meta property="og:image" content="https://bitokn.github.io/arc-transit-portal/data/link-preview.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:image:alt" content="A month calendar with a coloured bar for every bus and train ride" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <link rel="preload" href="./fonts/inter-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin />
+  <link rel="preload" href="./fonts/barlow-semi-condensed-latin-700-normal.woff2" as="font" type="font/woff2" crossorigin />
+  <link rel="preload" href="./fonts/barlow-semi-condensed-latin-600-normal.woff2" as="font" type="font/woff2" crossorigin />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
-  <div class="app-shell">
-    <header class="topbar">
-      <div class="topbar-left">
-        <span class="brand-mark" aria-hidden="true">ETS</span>
-        <div>
-          <div class="brand-title">Arc Transit Portal</div>
-          <div class="topbar-meta" id="topbar-meta">Edmonton Arc Card &amp; ETS GTFS Trip Reconstructor</div>
-        </div>
+  <!-- Icons, drawn once and reused with <use> -->
+  <svg class="sprite" aria-hidden="true" focusable="false">
+    <symbol id="mark" viewBox="0 0 32 32">
+      <path fill="#003da5" d="M8 0h16a8 8 0 0 1 8 8v2.4H0V8a8 8 0 0 1 8-8z" />
+      <path fill="#ffe119" d="M0 12h32v8H0z" />
+      <path fill="#f58231" d="M0 21.6h32V24a8 8 0 0 1-8 8H8a8 8 0 0 1-8-8z" />
+    </symbol>
+    <symbol id="i-prev" viewBox="0 0 20 20"><path d="M12.5 4.5 7 10l5.5 5.5" /></symbol>
+    <symbol id="i-next" viewBox="0 0 20 20"><path d="M7.5 4.5 13 10l-5.5 5.5" /></symbol>
+    <symbol id="i-down" viewBox="0 0 20 20"><path d="M4.5 7.5 10 13l5.5-5.5" /></symbol>
+    <symbol id="i-close" viewBox="0 0 20 20"><path d="m5 5 10 10M15 5 5 15" /></symbol>
+    <symbol id="i-alert" viewBox="0 0 20 20"><path d="M10 3.2 17.6 16.5H2.4zM10 8.3V12M10 14.2v.1" /></symbol>
+    <symbol id="i-ask" viewBox="0 0 20 20"><circle cx="10" cy="10" r="7.5" /><path d="M7.9 8a2.1 2.1 0 1 1 3 1.9c-.6.3-.9.7-.9 1.4M10 13.7v.1" /></symbol>
+    <symbol id="i-check" viewBox="0 0 20 20"><circle cx="10" cy="10" r="7.5" /><path d="m6.8 10.3 2.2 2.2 4.3-4.7" /></symbol>
+    <symbol id="i-lock" viewBox="0 0 20 20"><rect x="4" y="9" width="12" height="8" rx="2" /><path d="M6.8 9V6.3a3.2 3.2 0 0 1 6.4 0V9" /></symbol>
+    <symbol id="i-plus" viewBox="0 0 20 20"><path d="M10 4v12M4 10h12" /></symbol>
+    <symbol id="i-more" viewBox="0 0 20 20"><path stroke-width="3" d="M4.5 10h.01M10 10h.01M15.5 10h.01" /></symbol>
+    <symbol id="i-save" viewBox="0 0 20 20"><path d="M10 3v9.5M6 8.7l4 4 4-4M4 16.5h12" /></symbol>
+    <symbol id="i-file" viewBox="0 0 20 20"><path d="M10 13V4M6.3 7.5 10 3.8l3.7 3.7M4 16.5h12" /></symbol>
+    <symbol id="i-copy" viewBox="0 0 20 20"><rect x="7" y="7" width="9.5" height="9.5" rx="2" /><path d="M13 7V5.5a2 2 0 0 0-2-2H5.5a2 2 0 0 0-2 2V11a2 2 0 0 0 2 2H7" /></symbol>
+    <symbol id="i-sync" viewBox="0 0 20 20"><path d="M16.3 9.2A6.4 6.4 0 0 0 4.9 6.1M3.7 10.8a6.4 6.4 0 0 0 11.4 3.1M4.6 2.9v3.4H8M15.4 17.1v-3.4H12" /></symbol>
+    <symbol id="i-list" viewBox="0 0 20 20"><path d="M4 5.5h12M4 10h12M4 14.5h7" /></symbol>
+    <symbol id="i-bin" viewBox="0 0 20 20"><path d="M3.5 5.5h13M8 5.5V3.7h4v1.8M5.3 5.5l.7 11h8l.7-11M8.3 8.7v5M11.7 8.7v5" /></symbol>
+  </svg>
+
+  <a class="skip-link" href="#main">Skip to the rides</a>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <svg class="mark" aria-hidden="true"><use href="#mark" /></svg>
+        <p class="brand-name">Arc Transit Portal</p>
+        <p id="topbar-note" class="topbar-note with-rides hidden"></p>
       </div>
-      <div class="topbar-right">
-        <span class="status-pill privacy-pill" id="privacy-badge">100% in-browser · nothing uploaded</span>
-        <span class="status-pill" id="gtfs-badge">Loading ETS GTFS…</span>
-      </div>
-    </header>
+      <button id="add-file-btn" type="button" class="btn btn-primary with-rides hidden">
+        <svg class="icon" aria-hidden="true"><use href="#i-plus" /></svg>
+        <span class="btn-label">Add a file</span>
+      </button>
+      <button type="button" class="btn btn-icon with-rides hidden" popovertarget="more-menu" aria-label="Backup and more">
+        <svg class="icon" aria-hidden="true"><use href="#i-more" /></svg>
+      </button>
+    </div>
+  </header>
 
-    <main class="container">
-      <!-- Landing Hero + Upload Panel (visible on arrival; compacts once rides are loaded) -->
-      <section id="landing-panel" class="panel hero-panel" aria-labelledby="hero-heading">
-        <div id="hero-view" class="hero-grid">
-          <div class="hero-copy">
-            <div>
-              <h1 id="hero-heading" class="hero-heading">
-                Turn raw Edmonton Arc Card taps into reconstructed ETS trips &amp; monthly calendars.
-              </h1>
-              <p class="hero-lead">
-                Transaction exports from <code>myarc.ca</code> only record stop names and timestamps — never which bus or train you boarded. Arc Transit Portal pairs your taps, matches them against official Edmonton Transit Service GTFS stop sequences and LRT lines, and builds interactive commute calendars.
-              </p>
-            </div>
-
-            <ul class="feature-list">
-              <li><strong>Multi-CSV merge &amp; deduplication:</strong> drop any number of overlapping Arc CSV exports without duplicating rides or losing manual edits.</li>
-              <li><strong>Smart corrections queue:</strong> ranks shared-corridor routes by your riding habits, suggests missing tap-offs in one click, and flags <code>RSFS Default Location</code> GPS glitches.</li>
-              <li><strong>Calendar, PNG, CSV &amp; plain-text exports:</strong> inspect trips by month, filter by route, or download crisp Matplotlib-style calendar PNGs.</li>
-            </ul>
-
-            <div class="privacy-callout">
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-                <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
-                <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
-              </svg>
-              <span><strong>Your data never leaves your machine.</strong> Parsing, GTFS route matching, PNG rendering, and saved edits happen entirely inside your browser (<code>localStorage</code>) — zero servers, zero sign-in.</span>
-            </div>
-
-            <div class="hero-cta-row">
-              <button id="try-sample-btn" type="button" class="btn btn-primary btn-lg">
-                Try with Sample Data
-              </button>
-              <button id="hero-restore-btn" type="button" class="btn btn-secondary btn-lg">
-                Restore Backup
-              </button>
-              <span class="hero-helper-link">
-                Have an Arc Card? Export CSVs from <a href="https://www.myarc.ca/customer-login/" target="_blank" rel="noopener">myarc.ca</a>
-              </span>
-            </div>
-          </div>
-
-          <div class="upload-column">
-            <div
-              id="hero-dropzone"
-              class="dropzone"
-              role="button"
-              tabindex="0"
-              aria-label="Drop one or more Arc CSV files here or click to choose files"
-            >
-              <div class="dropzone-icon" aria-hidden="true">
-                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
-                  <polyline points="17 8 12 3 7 8"></polyline>
-                  <line x1="12" y1="3" x2="12" y2="15"></line>
-                </svg>
-              </div>
-              <div class="dropzone-title">Drop Arc CSV files here, or click to browse</div>
-              <div class="dropzone-sub">Upload one file or multiple months at once (<code>.csv</code> from myarc.ca). Processed locally in milliseconds.</div>
-            </div>
-
-            <div class="upload-options" aria-label="Import options">
-              <label class="checkbox-row" title="Infer missing exit taps from transfer locations and boarding patterns">
-                <input id="opt-infer-missing" type="checkbox" />
-                <span>I don't tap off (infer transfers)</span>
-              </label>
-              <label class="checkbox-row" title="Automatically pick the top history-ranked route on overlapping corridors">
-                <input id="opt-auto-pick" type="checkbox" />
-                <span>Auto-pick top route</span>
-              </label>
-              <label class="checkbox-row" title="Override the safety block when an export's timestamps are shifted ±60m">
-                <input id="opt-allow-shift" type="checkbox" />
-                <span>Allow ±1h shift</span>
-              </label>
-            </div>
-          </div>
-        </div>
-
-        <!-- Compact Upload Bar once rides are active -->
-        <div id="compact-upload-view" class="compact-bar hidden">
-          <div class="compact-bar-left">
-            <div
-              id="compact-dropzone"
-              class="compact-dropzone"
-              role="button"
-              tabindex="0"
-              aria-label="Drop or select more Arc CSV files to merge"
-            >
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
-                <polyline points="17 8 12 3 7 8"></polyline>
-                <line x1="12" y1="3" x2="12" y2="15"></line>
-              </svg>
-              <span id="compact-dropzone-label">Drop or browse Arc CSVs to merge…</span>
-            </div>
-
-            <span id="sample-dataset-badge" class="sample-banner hidden">
-              Viewing synthetic sample data (Oct–Nov 2025) — upload your own CSV anytime to replace
-            </span>
-          </div>
-
-          <div class="compact-bar-right">
-            <button id="toggle-import-opts-btn" type="button" class="btn btn-ghost btn-sm" aria-expanded="false">
-              Import Options
-            </button>
-            <button id="backup-btn" type="button" class="btn btn-secondary btn-sm">
-              Back up
-            </button>
-            <button id="restore-btn" type="button" class="btn btn-secondary btn-sm">
-              Restore
-            </button>
-            <button id="reload-sample-btn" type="button" class="btn btn-secondary btn-sm">
-              Load Sample Data
-            </button>
-            <button id="toggle-log-btn" type="button" class="btn btn-ghost btn-sm hidden">
-              Parse Log
-            </button>
-            <button id="clear-data-btn" type="button" class="btn btn-danger-ghost btn-sm">
-              Clear Data
-            </button>
-          </div>
-        </div>
-
-        <div id="compact-options-drawer" class="upload-options hidden" style="margin-top:0.75rem;">
-          <label class="checkbox-row">
-            <input id="opt-infer-missing-compact" type="checkbox" />
-            <span>I don't tap off (infer transfers)</span>
-          </label>
-          <label class="checkbox-row">
-            <input id="opt-auto-pick-compact" type="checkbox" />
-            <span>Auto-pick top route</span>
-          </label>
-          <label class="checkbox-row">
-            <input id="opt-allow-shift-compact" type="checkbox" />
-            <span>Allow ±1h timestamp shift</span>
-          </label>
-        </div>
-
-        <input id="file-input" type="file" accept=".csv,text/csv" multiple class="sr-only" />
-        <input id="restore-file-input" type="file" accept=".json,application/json" class="sr-only" />
-
-        <div id="timetable-warning-banner" class="notice notice-warn hidden" role="status"></div>
-        <div id="save-warning-banner" class="notice notice-warn hidden" role="alert"></div>
-        <div id="shift-warning-banner" class="notice notice-warn hidden" role="alert"></div>
-
-        <div id="parse-output-box" class="run-output hidden">
-          <div class="run-output-header">
-            <span id="parse-output-title">Import Summary</span>
-            <button id="close-output-btn" type="button" class="btn btn-ghost btn-xs">Hide</button>
-          </div>
-          <pre id="parse-output-pre"></pre>
-        </div>
-      </section>
-
-      <!-- Disambiguation & Review Queue -->
-      <section id="queue-section" class="panel queue-panel hidden" aria-labelledby="queue-heading">
-        <div class="section-header">
-          <div>
-            <h2 id="queue-heading">Needs Your Answer <span id="queue-count-badge" class="count-badge">0</span></h2>
-            <p class="muted small">Shared corridors are ranked by your riding history, and missing tap-offs offer 1-click historical exit suggestions. Choices persist locally.</p>
-          </div>
-        </div>
-        <div id="queue-list" class="queue-list"></div>
-      </section>
-
-      <!-- Month Workspace -->
-      <section id="workspace-section" class="panel workspace-panel hidden" aria-labelledby="workspace-heading">
-        <div class="workspace-toolbar">
-          <div class="month-nav">
-            <button id="prev-month-btn" type="button" class="btn btn-secondary btn-sm" aria-label="Previous month">&larr;</button>
-            <select id="month-select" class="month-select" aria-label="Select month"></select>
-            <button id="next-month-btn" type="button" class="btn btn-secondary btn-sm" aria-label="Next month">&rarr;</button>
-            <h2 id="workspace-heading" class="sr-only">Monthly Transit View</h2>
-          </div>
-
-          <div class="view-tabs" role="tablist" aria-label="View mode">
-            <button id="tab-calendar" type="button" role="tab" aria-selected="true" class="tab-btn active" data-view="calendar">Calendar</button>
-            <button id="tab-table" type="button" role="tab" aria-selected="false" class="tab-btn" data-view="table">Trip List</button>
-            <button id="tab-text" type="button" role="tab" aria-selected="false" class="tab-btn" data-view="text">Text Output</button>
-          </div>
-
-          <div class="export-actions">
-            <button id="download-png-btn" type="button" class="btn btn-secondary btn-sm">Download PNG</button>
-            <button id="download-csv-btn" type="button" class="btn btn-secondary btn-sm">Export CSV</button>
-          </div>
-        </div>
-
-        <!-- View 1: Interactive Calendar -->
-        <div id="view-calendar" class="view-pane">
-          <div class="calendar-layout">
-            <div class="calendar-main">
-              <div class="calendar-meta-bar">
-                <strong id="cal-month-title"></strong>
-                <span id="cal-month-stats" class="muted small"></span>
-              </div>
-              <div class="dow-row" aria-hidden="true">
-                <div>Mon</div><div>Tue</div><div>Wed</div><div>Thu</div><div>Fri</div><div>Sat</div><div>Sun</div>
-              </div>
-              <div id="calendar-grid" class="calendar-grid"></div>
-            </div>
-
-            <aside class="legend-panel" aria-label="Route legend">
-              <div class="legend-header">
-                <h3>Routes</h3>
-                <button id="clear-filter-btn" type="button" class="btn btn-ghost btn-xs hidden">Clear</button>
-              </div>
-              <div id="calendar-legend" class="legend-list"></div>
-            </aside>
-          </div>
-        </div>
-
-        <!-- View 2: Tabular Trip List -->
-        <div id="view-table" class="view-pane hidden">
-          <div class="table-controls">
-            <span id="table-count-label" class="muted small"></span>
-            <label class="checkbox-row">
-              <input id="show-deleted-toggle" type="checkbox" />
-              <span>Show deleted phantom taps</span>
-            </label>
-          </div>
-          <div class="table-wrap">
-            <table class="rides-table">
-              <thead>
-                <tr>
-                  <th>Date &amp; Time</th>
-                  <th>Route</th>
-                  <th>Entry &rarr; Exit</th>
-                  <th>Duration</th>
-                  <th></th>
-                </tr>
-              </thead>
-              <tbody id="rides-table-body"></tbody>
-            </table>
-          </div>
-        </div>
-
-        <!-- View 3: Classic Plain-Text Output -->
-        <div id="view-text" class="view-pane hidden">
-          <div class="text-toolbar">
-            <span class="muted small">Classic chronological plain-text output</span>
-            <button id="copy-text-btn" type="button" class="btn btn-secondary btn-sm">Copy Text</button>
-          </div>
-          <pre id="plain-text-output" class="plain-text-box"></pre>
-        </div>
-      </section>
-
-      <footer class="site-footer">
-        Client-side static build · Route matching powered by City of Edmonton ETS GTFS open data · All uploaded CSVs stay in your browser
-      </footer>
-    </main>
+  <div id="more-menu" class="menu" popover>
+    <p class="menu-info own-only">Your rides are saved in this browser only. Save a backup to keep them safe or move them to another device.</p>
+    <button id="backup-btn" type="button" class="menu-item own-only">
+      <svg class="icon" aria-hidden="true"><use href="#i-save" /></svg>Save a backup
+    </button>
+    <button id="restore-btn" type="button" class="menu-item">
+      <svg class="icon" aria-hidden="true"><use href="#i-file" /></svg>Open a backup
+    </button>
+    <button id="how-btn" type="button" class="menu-item">
+      <svg class="icon" aria-hidden="true"><use href="#i-ask" /></svg>Where to get your Arc file
+    </button>
+    <button id="toggle-log-btn" type="button" class="menu-item hidden">
+      <svg class="icon" aria-hidden="true"><use href="#i-list" /></svg>Last file, line by line
+    </button>
+    <button id="leave-sample-btn" type="button" class="menu-item sample-only">
+      <svg class="icon" aria-hidden="true"><use href="#i-close" /></svg>Close the sample
+    </button>
+    <button id="clear-data-btn" type="button" class="menu-item is-bad own-only">
+      <svg class="icon" aria-hidden="true"><use href="#i-bin" /></svg>Delete all rides
+    </button>
+    <p class="menu-info">ETS timetable <strong id="gtfs-badge">Loading…</strong></p>
   </div>
 
-  <!-- Ride Inspector / Edit Modal -->
-  <dialog id="ride-modal" class="modal">
-    <form id="ride-edit-form" class="modal-card">
-      <div class="modal-header">
-        <div>
-          <h3 id="modal-title">Edit Ride</h3>
-          <p id="modal-raw-provenance" class="muted tiny"></p>
+  <main id="main" class="page" tabindex="-1">
+    <!-- Notices -->
+    <div id="save-warning-banner" class="note note-bad hidden" role="alert">
+      <svg class="icon" aria-hidden="true"><use href="#i-alert" /></svg>
+      <p id="save-warning-text" class="note-body"></p>
+    </div>
+    <div id="import-note" class="note note-bad hidden" role="alert">
+      <svg class="icon" aria-hidden="true"><use href="#i-alert" /></svg>
+      <div class="note-body">
+        <p id="import-note-text"></p>
+        <button id="import-note-how-btn" type="button" class="link">Where to get your Arc file</button>
+        <button id="import-anyway-btn" type="button" class="btn">Import anyway</button>
+      </div>
+      <button id="import-note-close" type="button" class="btn btn-quiet btn-icon note-close" aria-label="Close">
+        <svg class="icon" aria-hidden="true"><use href="#i-close" /></svg>
+      </button>
+    </div>
+
+    <!-- First visit -->
+    <div id="landing-panel" class="landing hidden">
+      <div class="intro">
+        <h1>See every bus and train you rode</h1>
+        <p class="intro-lead">
+          Your Arc card history lists stops and times, but never the route. This page works out which
+          Edmonton bus or train each ride was, and puts them all on a calendar. Didn't tap off? It
+          guesses where you got off.
+        </p>
+        <div class="intro-actions">
+          <button id="hero-file-btn" type="button" class="btn btn-primary btn-lg">
+            <svg class="icon" aria-hidden="true"><use href="#i-file" /></svg>
+            <span class="btn-label">Choose your Arc file</span>
+          </button>
+          <button id="try-sample-btn" type="button" class="btn btn-lg"><span class="btn-label">Try it with sample rides</span></button>
         </div>
-        <button id="modal-close-btn" type="button" class="btn btn-ghost btn-sm" aria-label="Close">&times;</button>
+        <p class="intro-more">No file yet? <a href="#steps-heading">Get it in three steps</a></p>
+        <p class="intro-safe">
+          <svg class="icon" aria-hidden="true"><use href="#i-lock" /></svg>
+          <span><span>Your file never leaves this device.</span> <span>No account needed.</span></span>
+        </p>
       </div>
 
-      <input type="hidden" id="edit-ride-id" />
+      <figure class="preview">
+        <figcaption><strong id="preview-title">&nbsp;</strong><span>Made-up rides</span></figcaption>
+        <div class="weekdays" aria-hidden="true">
+          <span>Mon</span><span>Tue</span><span>Wed</span><span>Thu</span><span>Fri</span><span>Sat</span><span>Sun</span>
+        </div>
+        <ol id="preview-grid" class="days" role="img" aria-label="Example of a month: every ride is a bar in the colour of its route"></ol>
+      </figure>
 
-      <div class="modal-grid">
-        <label class="field">
-          <span>Route</span>
-          <input id="edit-route" type="text" placeholder="e.g. 4, 5, Capital Line" />
-        </label>
-        <label class="field">
-          <span>Direction</span>
-          <input id="edit-direction" type="text" placeholder="e.g. Capilano, Century Park" />
-        </label>
-        <label class="field field-full">
-          <span>Entry Stop</span>
-          <input id="edit-entry-stop" type="text" required />
-        </label>
-        <label class="field field-full">
-          <span>Exit Stop</span>
-          <input id="edit-exit-stop" type="text" placeholder="Leave blank if missing tap-off" />
-        </label>
-        <label class="field">
-          <span>Start Time</span>
-          <input id="edit-start-time" type="datetime-local" step="1" required />
-        </label>
-        <label class="field">
-          <span>End Time</span>
-          <input id="edit-end-time" type="datetime-local" step="1" />
-        </label>
-        <label class="field field-full">
-          <span>Correction Note (optional)</span>
-          <input id="edit-note" type="text" placeholder="e.g. Bus terminal stuck on RSFS Default Location" />
-        </label>
-      </div>
+      <section class="steps" aria-labelledby="steps-heading">
+        <h2 id="steps-heading">Where to get your Arc file</h2>
+        <ol id="how-list" class="how">
+          <li>
+            <strong>Sign in to <a href="https://www.myarc.ca/customer-login/" target="_blank" rel="noopener">myarc.ca</a></strong>
+            Use the account your card is registered to.
+          </li>
+          <li>
+            <strong>Open your card's transaction history</strong>
+            Then choose “Download Transaction History”.
+          </li>
+          <li>
+            <strong>Pick your dates and save the CSV file</strong>
+            Its name starts with <span class="file-name">transaction_export</span>. Choose it
+            here<span class="with-mouse"> or drop it anywhere on this page</span>. You can add more
+            files later; rides you already have are skipped.
+          </li>
+        </ol>
+        <p class="steps-more">Saved a backup from this page before? <button id="hero-restore-btn" type="button" class="link">Open the backup</button></p>
+      </section>
+    </div>
 
-      <p class="muted tiny">Manual edits are locked to this raw Arc tap in <code>localStorage</code> and survive overlapping CSV re-uploads without creating duplicates.</p>
+    <!-- Rides loaded -->
+    <div id="workspace-section" class="hidden">
+      <h1 class="sr-only">Your rides</h1>
 
-      <div class="modal-footer">
-        <button id="modal-delete-btn" type="button" class="btn btn-danger-ghost">Delete Ride</button>
-        <div class="modal-footer-right">
-          <button id="modal-cancel-btn" type="button" class="btn btn-secondary">Cancel</button>
-          <button type="submit" class="btn btn-primary">Save Changes</button>
+      <!-- Everything unanswered in one line. The questions open only when asked for. -->
+      <div id="queue-bar" class="note note-line hidden">
+        <svg class="icon" aria-hidden="true"><use id="queue-icon" href="#i-ask" /></svg>
+        <div class="note-body">
+          <p id="queue-heading"></p>
+          <p id="fill-note" class="note-sub"><span id="fill-text" role="status"></span> <button id="undo-fill-btn" type="button" class="link">Undo</button></p>
+        </div>
+        <div class="note-actions">
+          <button id="fill-btn" type="button" class="btn"></button>
+          <button id="queue-toggle-btn" type="button" class="btn" aria-controls="queue-section"></button>
         </div>
       </div>
+
+      <div class="layout">
+        <header class="month-head">
+          <div class="month-pick">
+            <div class="month-nav">
+              <button id="prev-month-btn" type="button" class="btn btn-icon" aria-label="Previous month">
+                <svg class="icon" aria-hidden="true"><use href="#i-prev" /></svg>
+              </button><button id="next-month-btn" type="button" class="btn btn-icon" aria-label="Next month">
+                <svg class="icon" aria-hidden="true"><use href="#i-next" /></svg>
+              </button>
+            </div>
+            <div class="month-title">
+              <h2 id="cal-month-title">&nbsp;</h2>
+              <svg class="icon" aria-hidden="true"><use href="#i-down" /></svg>
+              <select id="month-select" aria-label="Choose a month"></select>
+            </div>
+          </div>
+          <div class="month-stats">
+            <span id="cal-month-stats"></span>
+            <button id="filter-chip" type="button" class="filter-chip hidden"></button>
+            <button id="this-month-btn" type="button" class="link hidden"></button>
+          </div>
+          <div class="tabs" role="tablist" aria-label="View">
+            <button id="tab-calendar" type="button" role="tab" aria-selected="true" aria-controls="view-calendar" class="tab-btn" data-view="calendar">Calendar</button>
+            <button id="tab-table" type="button" role="tab" aria-selected="false" aria-controls="view-table" class="tab-btn" data-view="table" tabindex="-1">List</button>
+            <button id="tab-text" type="button" role="tab" aria-selected="false" aria-controls="view-text" class="tab-btn" data-view="text" tabindex="-1">Text</button>
+          </div>
+        </header>
+
+        <section id="queue-section" class="asks hidden" aria-labelledby="queue-heading">
+          <div id="queue-list"></div>
+        </section>
+
+        <div class="views">
+          <div id="view-calendar" class="view-pane" role="tabpanel" aria-labelledby="tab-calendar">
+            <div class="weekdays" aria-hidden="true">
+              <span>Mon</span><span>Tue</span><span>Wed</span><span>Thu</span><span>Fri</span><span>Sat</span><span>Sun</span>
+            </div>
+            <ol id="calendar-grid" class="days"></ol>
+            <p id="timetable-warning-banner" class="caveat hidden"></p>
+          </div>
+
+          <div id="view-table" class="view-pane hidden" role="tabpanel" aria-labelledby="tab-table">
+            <div class="pane-bar">
+              <span id="table-count-label" class="wide-only"></span>
+              <label class="check"><input id="show-deleted-toggle" type="checkbox" /><span>Show deleted rides</span></label>
+              <button type="button" class="btn phone-only" data-download="csv">
+                <svg class="icon" aria-hidden="true"><use href="#i-save" /></svg>
+                Spreadsheet
+              </button>
+            </div>
+            <ol id="rides-list" class="trips"></ol>
+          </div>
+
+          <div id="view-text" class="view-pane hidden" role="tabpanel" aria-labelledby="tab-text">
+            <div class="pane-bar">
+              <span>To paste into a message or a document.</span>
+              <button id="copy-text-btn" type="button" class="btn">
+                <svg class="icon" aria-hidden="true"><use href="#i-copy" /></svg>
+                Copy
+              </button>
+            </div>
+            <pre id="plain-text-output" class="plain" tabindex="0"></pre>
+          </div>
+        </div>
+
+        <aside id="routes-panel" class="routes" aria-labelledby="routes-heading">
+          <div class="side-head">
+            <h3 id="routes-heading">Routes</h3>
+          </div>
+          <div id="calendar-legend" class="route-list"></div>
+          <p id="shade-hint" class="route-hint hidden">A lighter shade is the same route the other way.</p>
+          <p id="guess-hint" class="route-hint hidden">A cut corner is a guess you accepted.</p>
+          <div class="save-row" role="group" aria-labelledby="save-heading">
+            <h3 id="save-heading"></h3>
+            <button type="button" class="btn" data-download="png">
+              <svg class="icon" aria-hidden="true"><use href="#i-save" /></svg>
+              Picture
+            </button>
+            <button type="button" class="btn" data-download="csv">
+              <svg class="icon" aria-hidden="true"><use href="#i-save" /></svg>
+              Spreadsheet
+            </button>
+          </div>
+        </aside>
+      </div>
+
+    </div>
+  </main>
+
+  <footer class="foot">
+    <p>An independent project, not run by ETS or Arc. Routes come from the City of Edmonton's open ETS timetable.
+      <a href="https://github.com/bitokn/arc-transit-portal" target="_blank" rel="noopener">Source code on GitHub</a></p>
+  </footer>
+
+  <input id="file-input" type="file" accept=".csv,text/csv,text/comma-separated-values" multiple class="hidden" aria-label="Arc files" />
+  <input id="restore-file-input" type="file" accept=".json,application/json" class="hidden" aria-label="Backup file" />
+
+  <!-- One day -->
+  <dialog id="day-modal" class="sheet" aria-labelledby="day-title">
+    <div class="sheet-head">
+      <div>
+        <h2 id="day-title"></h2>
+        <p id="day-summary"></p>
+      </div>
+      <button type="button" class="btn btn-quiet btn-icon" data-close aria-label="Close">
+        <svg class="icon" aria-hidden="true"><use href="#i-close" /></svg>
+      </button>
+    </div>
+    <div class="sheet-body"><ol id="day-list" class="day-list"></ol></div>
+  </dialog>
+
+  <!-- One ride: what is asked about it, or every field -->
+  <dialog id="ride-modal" class="sheet" aria-labelledby="modal-title">
+    <div class="sheet-head">
+      <div>
+        <h2 id="modal-title"></h2>
+        <p id="modal-when"></p>
+      </div>
+      <button id="modal-close-btn" type="button" class="btn btn-quiet btn-icon" data-close aria-label="Close">
+        <svg class="icon" aria-hidden="true"><use href="#i-close" /></svg>
+      </button>
+    </div>
+    <div id="modal-question" class="sheet-body ask-body"></div>
+    <form id="ride-edit-form" novalidate>
+      <div class="sheet-body">
+        <div class="fields">
+          <label class="field">Route<input id="edit-route" type="text" list="known-routes" autocomplete="off" placeholder="Leave empty to look it up" /></label>
+          <label class="field">Got on at<input id="edit-entry-stop" type="text" list="known-entry-stops" autocomplete="off" /></label>
+          <label class="field">Got off at<input id="edit-exit-stop" type="text" list="known-exit-stops" autocomplete="off" placeholder="Not known" /></label>
+          <div class="fields-times">
+            <label class="field">Date<input id="edit-date" type="date" /></label>
+            <label class="field">On<input id="edit-start-clock" type="text" inputmode="numeric" autocomplete="off" placeholder="08:15" /></label>
+            <label class="field">Off<input id="edit-end-clock" type="text" inputmode="numeric" autocomplete="off" placeholder="Not known" /></label>
+          </div>
+          <label class="field">Note<input id="edit-note" type="text" autocomplete="off" /></label>
+        </div>
+        <p id="modal-error" class="note note-bad hidden" role="alert"></p>
+        <details class="recorded">
+          <summary>What the card recorded</summary>
+          <p id="modal-raw-provenance"></p>
+        </details>
+      </div>
+      <div class="sheet-foot">
+        <button id="modal-delete-btn" type="button" class="btn btn-bad push">Delete ride</button>
+        <button type="button" class="btn" data-close>Cancel</button>
+        <button type="submit" class="btn btn-primary">Save</button>
+      </div>
+      <datalist id="known-routes"></datalist>
+      <datalist id="known-entry-stops"></datalist>
+      <datalist id="known-exit-stops"></datalist>
     </form>
   </dialog>
 
-  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  <!-- Where the file comes from, again -->
+  <dialog id="how-modal" class="sheet" aria-labelledby="how-title">
+    <div class="sheet-head">
+      <div><h2 id="how-title">Where to get your Arc file</h2></div>
+      <button type="button" class="btn btn-quiet btn-icon" data-close aria-label="Close">
+        <svg class="icon" aria-hidden="true"><use href="#i-close" /></svg>
+      </button>
+    </div>
+    <div id="how-body" class="sheet-body"></div>
+  </dialog>
+
+  <!-- What the last file did -->
+  <dialog id="parse-output-box" class="sheet" aria-labelledby="parse-output-title">
+    <div class="sheet-head">
+      <div><h2 id="parse-output-title">Last file, line by line</h2></div>
+      <button id="close-output-btn" type="button" class="btn btn-quiet btn-icon" data-close aria-label="Close">
+        <svg class="icon" aria-hidden="true"><use href="#i-close" /></svg>
+      </button>
+    </div>
+    <div class="sheet-body"><pre id="parse-output-pre" class="plain" tabindex="0"></pre></div>
+  </dialog>
+
+  <!-- Are you sure? -->
+  <dialog id="confirm-modal" class="sheet sheet-small" aria-labelledby="confirm-title" aria-describedby="confirm-text">
+    <div class="sheet-head"><div><h2 id="confirm-title"></h2></div></div>
+    <div class="sheet-body"><p id="confirm-text"></p></div>
+    <div class="sheet-foot">
+      <button type="button" class="btn" data-close>Cancel</button>
+      <button id="confirm-yes-btn" type="button" class="btn btn-danger"></button>
+    </div>
+  </dialog>
+
+  <div id="drop-hint" class="drop-hint hidden" aria-hidden="true"><p>Drop your Arc file here</p></div>
+  <div id="ride-tip" class="tip hidden" aria-hidden="true"></div>
+  <div id="toast" class="toast" popover="manual"></div>
 
   <script type="module" src="./js/app.js"></script>
 </body>

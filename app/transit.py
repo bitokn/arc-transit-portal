@@ -9,10 +9,14 @@ BAD_STOP_NAMES = frozenset({"", "unknown", "rsfs default location"})
 _BAY_RE = re.compile(r"\s+Bay\s+(\w+)$", flags=re.IGNORECASE)
 
 
+def stop_without_bay(name: str) -> str:
+    """Normalizes whitespace and strips a trailing 'Bay X'."""
+    return _BAY_RE.sub("", " ".join((name or "").replace("\xa0", " ").split()))
+
+
 def normalize_stop_name(name: str) -> str:
     """Normalize whitespace, strip trailing 'Bay X' suffixes, and lowercase."""
-    cleaned = " ".join((name or "").replace("\xa0", " ").split()).strip()
-    return _BAY_RE.sub("", cleaned).lower()
+    return stop_without_bay(name).lower()
 
 
 def extract_bay(name: str) -> str:
@@ -188,3 +192,21 @@ def find_matching_routes(
         if key not in matches and pattern.connects(norm_entry, norm_exit):
             matches.append(key)
     return matches
+
+
+def linked_stops(
+    stop: str, patterns: list[RoutePattern], *, is_lrt: bool | None = None, before: bool = False
+) -> list[str]:
+    """Where a ride from this stop can end without changing, or, with `before`, where a ride to it
+    can have begun. Alphabetical and without bay letters."""
+    norm_stop = normalize_stop_name(stop)
+    names: dict[str, str] = {}
+    for pattern in patterns:
+        if (is_lrt is not None and pattern.is_lrt != is_lrt) or norm_stop not in pattern.stop_set:
+            continue
+        at = [i for i, name in enumerate(pattern.normalized_stops) if name == norm_stop]
+        linked = pattern.stops[: at[-1]] if before else pattern.stops[at[0] + 1 :]
+        for name in linked:
+            names.setdefault(normalize_stop_name(name), stop_without_bay(name))
+    names.pop(norm_stop, None)
+    return [names[key] for key in sorted(names)]

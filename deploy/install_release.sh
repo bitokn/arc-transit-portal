@@ -15,6 +15,7 @@
 #   HEALTH_TIMEOUT_SEC Seconds to wait for /health (default: 20)
 #   KEEP_RELEASES      Number of recent releases to retain (default: 3)
 #   KEEP_BACKUPS       Number of pre-deploy DB backups to retain (default: 5)
+#   KEEP_BACKUP_DAYS   Also retain every backup younger than this many days (default: 30)
 #   PYTHON_BIN         Base python3 interpreter for creating venv (default: python3)
 #   VENV_SOURCE        Optional existing venv path to reuse instead of running pip (for offline tests)
 #   SKIP_CHOWN         If "1", skip chown/sudo user switching (for non-root tests)
@@ -37,6 +38,7 @@ HEALTH_URL="${HEALTH_URL:-http://127.0.0.1:8080/health}"
 HEALTH_TIMEOUT_SEC="${HEALTH_TIMEOUT_SEC:-20}"
 KEEP_RELEASES="${KEEP_RELEASES:-3}"
 KEEP_BACKUPS="${KEEP_BACKUPS:-5}"
+KEEP_BACKUP_DAYS="${KEEP_BACKUP_DAYS:-30}"
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 VENV_SOURCE="${VENV_SOURCE:-}"
 SKIP_CHOWN="${SKIP_CHOWN:-0}"
@@ -54,6 +56,12 @@ SWITCHED=false
 INSTALLED_OK=false
 
 cleanup() {
+  if [ "${SWITCHED}" = true ] && [ "${INSTALLED_OK}" != true ]; then
+    # Stopped halfway, for example because the connection broke. Then nothing can be printed either.
+    trap '' PIPE
+    echo "==> Stopped before the new release was checked." >&2 2>/dev/null || exec >/dev/null 2>&1
+    rollback
+  fi
   if [ -n "${ENV_INCOMING}" ] && [ -e "${ENV_INCOMING}" ]; then
     rm -f "${ENV_INCOMING}"
   fi
@@ -176,7 +184,29 @@ if [ -n "${ENV_INCOMING}" ] && [ -f "${ENV_INCOMING}" ] && [ -f "${ENV_FILE}" ];
   cp "${ENV_FILE}" "${PREV_ENV_BACKUP}"
 fi
 
+answers() {
+  "${RELEASE_DIR}/.venv/bin/python" -c '
+import sys, time, urllib.request
+url = sys.argv[1]
+deadline = time.monotonic() + float(sys.argv[2])
+last_err = ""
+while time.monotonic() < deadline:
+    try:
+        with urllib.request.urlopen(url, timeout=2.0) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+            if resp.status == 200 and "\"ok\"" in body:
+                sys.exit(0)
+            last_err = f"HTTP {resp.status}: {body[:120]}"
+    except Exception as exc:
+        last_err = str(exc)
+    time.sleep(0.25)
+print(f"Health check failed for {url}: {last_err}", file=sys.stderr)
+sys.exit(1)
+' "${HEALTH_URL}" "${HEALTH_TIMEOUT_SEC}"
+}
+
 rollback() {
+  SWITCHED=false
   echo "ERROR: New release failed verification — rolling back..." >&2
   "${SYSTEMCTL_CMD}" stop "${SERVICE_NAME}" || true
   if [ -n "${BACKUP_PATH}" ] && [ -f "${BACKUP_PATH}" ] && [ -n "${BACKUP_SCHEMA_VERSION}" ]; then
@@ -216,6 +246,11 @@ except Exception:
   fi
   "${SYSTEMCTL_CMD}" daemon-reload || true
   "${SYSTEMCTL_CMD}" restart "${SERVICE_NAME}" || true
+  if answers; then
+    echo "==> The earlier release is running again." >&2
+  else
+    echo "==> No release answers now. The server needs a look." >&2
+  fi
   rm -rf "${RELEASE_DIR}"
 }
 
@@ -240,29 +275,7 @@ if ! "${SYSTEMCTL_CMD}" daemon-reload || ! "${SYSTEMCTL_CMD}" restart "${SERVICE
 fi
 
 echo "==> Probing ${HEALTH_URL} (timeout ${HEALTH_TIMEOUT_SEC}s)..."
-HEALTH_OK=false
-if "${RELEASE_DIR}/.venv/bin/python" -c '
-import sys, time, urllib.request
-url = sys.argv[1]
-deadline = time.monotonic() + float(sys.argv[2])
-last_err = ""
-while time.monotonic() < deadline:
-    try:
-        with urllib.request.urlopen(url, timeout=2.0) as resp:
-            body = resp.read().decode("utf-8", errors="replace")
-            if resp.status == 200 and "\"ok\"" in body:
-                sys.exit(0)
-            last_err = f"HTTP {resp.status}: {body[:120]}"
-    except Exception as exc:
-        last_err = str(exc)
-    time.sleep(0.25)
-print(f"Health check failed for {url}: {last_err}", file=sys.stderr)
-sys.exit(1)
-' "${HEALTH_URL}" "${HEALTH_TIMEOUT_SEC}"; then
-  HEALTH_OK=true
-fi
-
-if [ "${HEALTH_OK}" != true ]; then
+if ! answers; then
   "${JOURNALCTL_CMD}" -u "${SERVICE_NAME}" -n 25 --no-pager >&2 || true
   rollback
   exit 1
@@ -282,10 +295,9 @@ if [ "${#ALL_RELEASES[@]}" -gt "${KEEP_RELEASES}" ]; then
   done
 fi
 
-# Prune old pre-deploy DB backups (keeping KEEP_BACKUPS newest)
+# Prune old pre-deploy DB backups. The KEEP_BACKUPS newest can all be from one afternoon when every
+# merge deploys, so younger ones stay as well.
 mapfile -t ALL_BACKUPS < <(ls -1t "${BACKUPS_DIR}"/bus_tracker-*.db 2>/dev/null || true)
 if [ "${#ALL_BACKUPS[@]}" -gt "${KEEP_BACKUPS}" ]; then
-  for old in "${ALL_BACKUPS[@]:KEEP_BACKUPS}"; do
-    rm -f "${old}"
-  done
+  find "${ALL_BACKUPS[@]:KEEP_BACKUPS}" -mtime "+${KEEP_BACKUP_DAYS}" -delete
 fi

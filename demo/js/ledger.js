@@ -5,14 +5,19 @@
 
 import { HistoricalAnalyzer } from "./analyzer.js";
 import { addSecondsToIsoLocal, pairTaps, parseArcCsvText, parseIsoLocal } from "./arc_csv.js";
-import {
-  findMatchingRoutes,
-  inferMissingTapFromPatterns,
-  isSuspiciousStop,
-  normalizeStopName,
-} from "./transit.js";
+import { ExitGuesser } from "./guesses.js";
+import { findMatchingRoutes, isSuspiciousStop, normalizeStopName } from "./transit.js";
 
 export const MAX_NORMAL_RIDE_SECONDS = 3 * 3600;
+const WAITING = ["needs_disambiguation", "needs_review", "incomplete"];
+
+// What a person can correct, and what the card recorded there.
+const RECORDED = {
+  entry_stop: "raw_entry_stop",
+  start_time: "raw_entry_time",
+  exit_stop: "raw_exit_stop",
+  end_time: "raw_exit_time",
+};
 export const STORAGE_KEY = "arc_transit_portal_demo_v1";
 const STORAGE_VERSION = 1;
 const UNREADABLE_PREFIX = `${STORAGE_KEY}_unreadable_`;
@@ -31,15 +36,6 @@ export function formatDurationHms(seconds) {
   const m = Math.floor((abs % 3600) / 60);
   const s = abs % 60;
   return `${sign}${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
-}
-
-export function formatDurationShort(seconds) {
-  if (seconds === null || seconds === undefined) return "Unknown";
-  const mins = Math.round(seconds / 60);
-  if (mins < 60) return `${mins}m`;
-  const h = Math.floor(mins / 60);
-  const m = Math.abs(mins % 60);
-  return `${h}h ${String(m).padStart(2, "0")}m`;
 }
 
 export function formatRideLine(ride) {
@@ -100,109 +96,37 @@ export function detectTimeShift(paired, existingRides) {
   return shiftPlus60 >= shiftMinus60 ? 60 : -60;
 }
 
-export function classifyPairedTap(
-  pairedTap,
-  patterns,
-  analyzer,
-  { autoPickFirst = false, source = "csv_upload" } = {}
-) {
+/**
+ * Matches one ride to the routes that serve it, or says why it needs a person's answer. Past rides
+ * have no say yet: refreshQueueAnalysis ranks the answers once every certain ride is saved.
+ */
+export function classifyPairedTap(pairedTap, patterns, source = "csv_upload") {
   const entryIso = pairedTap.entry.iso;
   const exitStop = pairedTap.exit ? pairedTap.exit.location : null;
   const exitIso = pairedTap.exit ? pairedTap.exit.iso : null;
   const rawTapKey = makeRawTapKey(pairedTap.entry.location, entryIso, exitStop, exitIso);
 
-  const base = {
-    raw_entry_stop: pairedTap.entry.location,
-    raw_entry_time: entryIso,
-    raw_exit_stop: exitStop,
-    raw_exit_time: exitIso,
-    raw_tap_key: rawTapKey,
-    service_type: pairedTap.entry.serviceType,
-    entry_stop: pairedTap.entry.location,
-    exit_stop: exitStop,
-    start_time: entryIso,
-    end_time: exitIso,
-    duration_seconds: null,
-    is_guessed: false,
-    route: null,
-    direction: null,
-    status: "incomplete",
-    candidate_routes: [],
-    suggested_exit: null,
-    review_reason: null,
-    note: "",
-    is_manually_edited: false,
-    source,
-  };
-
-  // Case A: Missing exit tap (or Arc "Pass Missing Tap Fare")
-  if (!pairedTap.exit) {
-    base.status = "incomplete";
-    base.review_reason = pairedTap.isMissingFare ? "missing_tap_fare" : "missing_exit_tap";
-    base.suggested_exit = analyzer.suggestExit(pairedTap.entry.location, entryIso);
-    return base;
-  }
-
-  const durationSec = pairedTap.exit.epochSec - pairedTap.entry.epochSec;
-  base.duration_seconds = durationSec;
-
-  // Case B: Broken Arc terminal GPS / impossible ride checks
-  if (isSuspiciousStop(pairedTap.entry.location) || isSuspiciousStop(pairedTap.exit.location)) {
-    base.status = "needs_review";
-    base.review_reason = "suspicious_stop";
-    return base;
-  }
-
-  if (normalizeStopName(pairedTap.entry.location) === normalizeStopName(pairedTap.exit.location)) {
-    base.status = "needs_review";
-    base.review_reason = "same_entry_exit";
-    return base;
-  }
-
-  if (durationSec < 0 || durationSec > MAX_NORMAL_RIDE_SECONDS) {
-    base.status = "needs_review";
-    base.review_reason = "unusual_duration";
-    return base;
-  }
-
-  // Case C: Match against GTFS bus patterns + LRT lines
-  const candidates = findMatchingRoutes(
-    pairedTap.entry.location,
-    pairedTap.exit.location,
-    patterns,
-    { isLrt: pairedTap.entry.serviceType ? pairedTap.entry.isLrt : null }
+  return matched(
+    {
+      raw_entry_stop: pairedTap.entry.location,
+      raw_entry_time: entryIso,
+      raw_exit_stop: exitStop,
+      raw_exit_time: exitIso,
+      raw_tap_key: rawTapKey,
+      service_type: pairedTap.entry.serviceType,
+      entry_stop: pairedTap.entry.location,
+      exit_stop: exitStop,
+      start_time: entryIso,
+      end_time: exitIso,
+      duration_seconds: secondsBetween(entryIso, exitIso),
+      is_guessed: false,
+      review_reason: pairedTap.isMissingFare ? "missing_tap_fare" : null,
+      note: "",
+      is_manually_edited: false,
+      source,
+    },
+    patterns
   );
-
-  if (candidates.length === 1) {
-    base.route = candidates[0][0];
-    base.direction = candidates[0][1];
-    base.status = "confirmed";
-    return base;
-  }
-
-  if (candidates.length > 1) {
-    const ranked = analyzer.rankCandidates(
-      pairedTap.entry.location,
-      pairedTap.exit.location,
-      entryIso,
-      candidates
-    );
-    if (autoPickFirst) {
-      base.route = ranked[0].route;
-      base.direction = ranked[0].direction;
-      base.status = "confirmed";
-      return base;
-    }
-    base.status = "needs_disambiguation";
-    base.candidate_routes = ranked;
-    base.review_reason = "multiple_routes";
-    return base;
-  }
-
-  // Case D: Zero matching routes
-  base.status = "needs_review";
-  base.review_reason = "no_matching_route";
-  return base;
 }
 
 /* --- Rules for changing a stored ride. Same rules as app/ride_rules.py; see conformance/. --- */
@@ -230,14 +154,63 @@ function localTime(field, text) {
   return parsed.iso;
 }
 
+/** Every [route, direction] that runs from where the ride began to where it ended. */
+function routesFor(ride, patterns) {
+  const isLrt = ride.service_type ? ride.service_type === "ETS LRT" : null;
+  return findMatchingRoutes(ride.entry_stop, ride.exit_stop, patterns, { isLrt });
+}
+
+/**
+ * The ride with its route if exactly one fits its stops, or else with the question to ask.
+ * `checkTimes: false` is for a person who says that the times are right.
+ */
+function matched(ride, patterns, { checkTimes = true } = {}) {
+  const result = (status, review_reason, found = {}) => ({
+    ...ride,
+    route: null,
+    direction: null,
+    candidate_routes: [],
+    suggested_exit: null,
+    status,
+    review_reason,
+    ...found,
+  });
+
+  if (!ride.exit_stop) {
+    const isFare = ride.review_reason === "missing_tap_fare";
+    return result("incomplete", isFare ? "missing_tap_fare" : "missing_exit_tap");
+  }
+  if (isSuspiciousStop(ride.entry_stop) || isSuspiciousStop(ride.exit_stop)) {
+    return result("needs_review", "suspicious_stop");
+  }
+  if (normalizeStopName(ride.entry_stop) === normalizeStopName(ride.exit_stop)) {
+    return result("needs_review", "same_entry_exit");
+  }
+  const seconds = ride.duration_seconds;
+  if (checkTimes && seconds !== null && (seconds < 0 || seconds > MAX_NORMAL_RIDE_SECONDS)) {
+    return result("needs_review", "unusual_duration");
+  }
+
+  const routes = routesFor(ride, patterns);
+  if (routes.length === 1) {
+    return result("confirmed", null, { route: routes[0][0], direction: routes[0][1] });
+  }
+  if (routes.length === 0) return result("needs_review", "no_matching_route");
+  const candidate_routes = routes.map(([route, direction]) => ({ route, direction }));
+  return result("needs_disambiguation", "multiple_routes", { candidate_routes });
+}
+
 /**
  * The ride with a person's changes. Fields left out stay as they are; null or "" clears one.
- * Giving a route confirms the ride unless another status is asked for. Without a route it cannot
- * be confirmed: it stays in the review queue. Throws an Error written for the user.
+ * Giving a route confirms the ride unless another status is asked for. Confirming it without a
+ * route looks the route up from its stops, and keeps asking if that does not settle it. Asking for
+ * a waiting status asks about the ride again, as if it were new. Throws an Error written for the
+ * user. While the timetable (`patterns`) is missing, no route is looked up.
  */
-function edited(ride, changes) {
+function edited(ride, changes, patterns = null) {
   const result = { ...ride, is_manually_edited: true };
-  if (changes.route) result.status = "confirmed";
+  const asked = changes.status ?? (changes.route ? "confirmed" : null);
+  if (asked) result.status = asked;
   for (const [field, value] of Object.entries(changes)) {
     if (field === "status" || field === "is_guessed") {
       result[field] = value;
@@ -261,13 +234,17 @@ function edited(ride, changes) {
     result.is_guessed = false; // no longer the suggestion, but what a person says
   }
 
-  if (result.status === "confirmed") {
-    if (result.route) {
-      Object.assign(result, { review_reason: null, candidate_routes: [], suggested_exit: null });
-    } else {
-      result.status = statusFromData(result);
-    }
+  const canLookUp = patterns?.length > 0;
+  if (WAITING.includes(asked) && canLookUp) {
+    const again = matched(result, patterns);
+    const asRecorded = Object.entries(RECORDED).every(([field, raw]) => again[field] === again[raw]);
+    return { ...again, is_manually_edited: Boolean(again.note) || !asRecorded };
   }
+  if (result.status === "confirmed" && result.route) {
+    return { ...result, review_reason: null, candidate_routes: [], suggested_exit: null };
+  }
+  if (asked === "confirmed" && canLookUp) return matched(result, patterns, { checkTimes: false });
+  if (result.status === "confirmed") result.status = statusFromData(result);
   return result;
 }
 
@@ -332,43 +309,42 @@ export function createLedger(initialRides = [], isSampleDataset = false) {
   };
 }
 
+/** An older version wrote unclear guesses into the ride itself. Turns them back into questions. */
+function takeOutOldGuess(ride) {
+  if (ride.status !== "needs_disambiguation" || !ride.is_guessed || ride.raw_exit_time) return;
+  Object.assign(ride, {
+    status: "incomplete",
+    review_reason: "missing_exit_tap",
+    exit_stop: null,
+    end_time: null,
+    duration_seconds: null,
+    candidate_routes: [],
+    is_guessed: false,
+  });
+}
+
 /**
- * Re-computes HistoricalAnalyzer across all confirmed non-guessed rides so queue items
- * always show up-to-date route rankings and 1-click missing tap-off suggestions.
+ * Brings the guesses for all waiting rides up to date with the rides that are certain by now.
+ * Runs after every change to rides. A guess only becomes part of a ride once someone accepts it.
  */
 export function refreshQueueAnalysis(ledger, patterns) {
-  const analyzer = new HistoricalAnalyzer(ledger.rides);
+  ledger.rides.forEach(takeOutOldGuess);
+  const history = new HistoricalAnalyzer(ledger.rides);
+  const guesser = new ExitGuesser(ledger.rides, history, patterns);
   for (const r of ledger.rides) {
-    if (r.is_manually_edited) continue;
     if (r.status === "incomplete") {
-      if (r.suggested_exit?.source !== "transfer_inference") {
-        r.suggested_exit = analyzer.suggestExit(r.entry_stop, r.start_time);
-      }
+      r.suggested_exit = guesser.guess(r);
     } else if (r.status === "needs_disambiguation" && r.entry_stop && r.exit_stop) {
-      // Re-rank the choices saved when this ride was matched instead of re-matching against
-      // today's timetable (which may have dropped or changed older routes).
-      const storedCands = Array.isArray(r.candidate_routes)
-        ? r.candidate_routes.map((c) => [c.route, c.direction])
-        : [];
-      const rawCands =
-        storedCands.length > 1
-          ? storedCands
-          : patterns?.length
-            ? findMatchingRoutes(r.entry_stop, r.exit_stop, patterns, {
-                isLrt: r.service_type ? r.service_type === "ETS LRT" : null,
-              })
-            : [];
-      if (rawCands.length > 1) {
-        r.candidate_routes = analyzer.rankCandidates(
-          r.entry_stop,
-          r.exit_stop,
-          r.start_time,
-          rawCands
-        );
+      // Rank the choices saved when this ride was matched instead of matching it again: today's
+      // timetable may have dropped or changed older routes.
+      let choices = (r.candidate_routes ?? []).map((c) => [c.route, c.direction]);
+      if (choices.length < 2 && patterns?.length) {
+        const isLrt = r.service_type ? r.service_type === "ETS LRT" : null;
+        choices = findMatchingRoutes(r.entry_stop, r.exit_stop, patterns, { isLrt });
       }
+      r.candidate_routes = history.rankCandidates(r.entry_stop, r.exit_stop, r.start_time, choices);
     }
   }
-  return analyzer;
 }
 
 /**
@@ -390,13 +366,7 @@ function ingestIntoDraft(
   ledger,
   files,
   patterns,
-  {
-    autoPickFirst = false,
-    allowTimeShift = false,
-    inferMissingTaps = false,
-    source = "csv_upload",
-    isSample = false,
-  } = {}
+  { allowTimeShift = false, source = "csv_upload", isSample = false } = {}
 ) {
   if (!Array.isArray(files) || files.length === 0) {
     return {
@@ -404,7 +374,6 @@ function ingestIntoDraft(
       addedCount: 0,
       upgradedCount: 0,
       skippedCount: 0,
-      inferredCount: 0,
       disambiguateCount: 0,
       reviewCount: 0,
       warnings: [],
@@ -424,7 +393,6 @@ function ingestIntoDraft(
   let totalAdded = 0;
   let totalUpgraded = 0;
   let totalSkipped = 0;
-  let totalInferred = 0;
   const allWarnings = [];
   const logBlocks = [];
 
@@ -448,14 +416,13 @@ function ingestIntoDraft(
       const msg =
         `Blocked import (${pf.name}): timestamps appear shifted by ${sign}${shiftMinutes} minutes ` +
         `compared to your saved rides (known myarc.ca timezone export bug). ` +
-        `Nothing was imported, to prevent duplicates. Check "Allow ±1h timestamp shift" to override.`;
+        `Nothing was imported, to prevent duplicates.`;
       return {
         status: "warning",
         shiftMinutes,
         addedCount: 0,
         upgradedCount: 0,
         skippedCount: 0,
-        inferredCount: 0,
         disambiguateCount: countByStatus(ledger.rides, ["needs_disambiguation"]),
         reviewCount: countByStatus(ledger.rides, ["needs_review", "incomplete"]),
         warnings: allWarnings,
@@ -464,21 +431,16 @@ function ingestIntoDraft(
       };
     }
 
-    const analyzer = new HistoricalAnalyzer(ledger.rides);
     let fileAdded = 0;
     let fileUpgraded = 0;
     let fileSkipped = 0;
     const fileLines = [`Source: ${pf.name}`];
     for (const w of pf.warnings) fileLines.push(`Note: ${w}`);
 
-    const newlyInsertedIncomplete = [];
-
-    const incoming = pf.paired.map((p) =>
-      classifyPairedTap(p, patterns, analyzer, { autoPickFirst, source })
-    );
+    const incoming = pf.paired.map((p) => classifyPairedTap(p, patterns, source));
     const incomingKeys = new Set(incoming.map((ride) => ride.raw_tap_key));
 
-    for (const [i, ride] of incoming.entries()) {
+    for (const ride of incoming) {
       if (ledger.rides.some((r) => r.raw_tap_key === ride.raw_tap_key)) {
         fileSkipped++;
         continue;
@@ -500,10 +462,6 @@ function ingestIntoDraft(
         ledger.rides.push(ride);
         fileAdded++;
         fileLines.push(`  [new]      ${formatRideLine(ride)}`);
-        if (ride.status === "incomplete") {
-          const nextEntry = i + 1 < pf.paired.length ? pf.paired[i + 1].entry : null;
-          newlyInsertedIncomplete.push({ ride, pairedTap: pf.paired[i], nextEntry });
-        }
         continue;
       }
 
@@ -514,54 +472,6 @@ function ingestIntoDraft(
       } else {
         fileUpgraded++;
         fileLines.push(`  [upgraded] ${formatRideLine(stored)}`);
-      }
-    }
-
-    // Optional single-tapper inference for missing-exit rides using RoutePatterns + transfer/next taps.
-    // Guesses stay in the review queue with 1-click acceptance instead of being confirmed automatically.
-    if (inferMissingTaps && newlyInsertedIncomplete.length > 0) {
-      const updatedAnalyzer = new HistoricalAnalyzer(ledger.rides);
-      for (const item of newlyInsertedIncomplete) {
-        const inf = inferMissingTapFromPatterns(
-          item.pairedTap.entry,
-          item.pairedTap.missingTap,
-          item.nextEntry,
-          patterns,
-          updatedAnalyzer.stopRouteCounts
-        );
-        if (!inf) continue;
-        const durationSeconds = inf.endTimeIso
-          ? Math.max(0, inf.endEpochSec - item.pairedTap.entry.epochSec)
-          : null;
-        if (inf.candidateRoutes.length > 1) {
-          item.ride.is_guessed = true;
-          item.ride.suggested_exit = null;
-          if (inf.exitStop) item.ride.exit_stop = inf.exitStop;
-          if (inf.endTimeIso) {
-            item.ride.end_time = inf.endTimeIso;
-            item.ride.duration_seconds = durationSeconds;
-          }
-          item.ride.status = "needs_disambiguation";
-          item.ride.review_reason = "multiple_routes";
-          item.ride.candidate_routes = inf.candidateRoutes.map(([rt, dr]) => ({
-            route: rt,
-            direction: dr,
-            score: 0,
-            history_count: 0,
-            reason: "Transfer corridor match",
-          }));
-        } else {
-          item.ride.suggested_exit = {
-            route: inf.route,
-            direction: inf.direction,
-            exit_stop: inf.exitStop,
-            end_time: inf.endTimeIso,
-            duration_seconds: durationSeconds ?? 0,
-            source: "transfer_inference",
-            method: inf.method,
-          };
-        }
-        totalInferred++;
       }
     }
 
@@ -582,7 +492,7 @@ function ingestIntoDraft(
     ledger.isSampleDataset = true;
   }
 
-  // Re-run HistoricalAnalyzer across all confirmed rides (including newly added ones!)
+  // Every certain ride is saved now, so the unclear ones can be judged by all of them.
   refreshQueueAnalysis(ledger, patterns);
 
   const disambiguateCount = countByStatus(ledger.rides, ["needs_disambiguation"]);
@@ -593,7 +503,6 @@ function ingestIntoDraft(
     addedCount: totalAdded,
     upgradedCount: totalUpgraded,
     skippedCount: totalSkipped,
-    inferredCount: totalInferred,
     disambiguateCount,
     reviewCount,
     warnings: allWarnings,
@@ -610,20 +519,67 @@ export function disambiguateRide(ledger, rideId, route, direction, patterns = nu
   return updateRide(ledger, rideId, { route, direction, status: "confirmed" }, patterns);
 }
 
+/** The best guess for a ride that waits for an answer, or null. A `strong` one is very likely. */
+export function bestGuess(ride) {
+  if (ride.status === "incomplete") return ride.suggested_exit ?? null;
+  if (ride.status === "needs_disambiguation") return ride.candidate_routes?.[0] ?? null;
+  return null;
+}
+
+/** The changes that accept the best guess. */
+function guessedChanges(ride) {
+  const { route, direction, exit_stop, duration_seconds } = bestGuess(ride);
+  const accepted = { route, direction, is_guessed: true, status: "confirmed" };
+  if (ride.status !== "incomplete") return accepted; // the exit is known
+  const end_time = duration_seconds // counted from the start, which may have been corrected
+    ? addSecondsToIsoLocal(ride.start_time, duration_seconds)
+    : null;
+  return { ...accepted, exit_stop, end_time };
+}
+
 export function applyExitSuggestion(ledger, rideId, patterns = null) {
   const ride = ledger.rides.find((r) => r.id === rideId);
   if (!ride?.suggested_exit) return null;
-  const { route, direction, exit_stop, duration_seconds } = ride.suggested_exit;
-  const end_time = addSecondsToIsoLocal(ride.start_time, duration_seconds); // start may be corrected
-  const changes = { route, direction, exit_stop, end_time, is_guessed: true, status: "confirmed" };
-  return updateRide(ledger, rideId, changes, patterns);
+  return updateRide(ledger, rideId, guessedChanges(ride), patterns);
+}
+
+/** The waiting rides that have a guess, or only those with a strong one. */
+export function listGuessedRides(ledger, { onlyStrong = false } = {}) {
+  return listQueueRides(ledger).filter((ride) => {
+    const guess = bestGuess(ride);
+    return guess && (guess.strong || !onlyStrong);
+  });
+}
+
+/**
+ * Accepts the best guess for each of these rides, which stay marked as guesses. Returns a function
+ * that takes it all back, except for rides that somebody has changed since.
+ */
+export function acceptGuesses(ledger, rides, patterns = null) {
+  const before = rides.map((ride) => ({ ...ride }));
+  for (const ride of rides) {
+    // Still the page's guess, not what a person said: a real tap must be able to replace it.
+    const { is_manually_edited } = ride;
+    Object.assign(ride, edited(ride, guessedChanges(ride)), { is_manually_edited });
+  }
+  refreshQueueAnalysis(ledger, patterns);
+  const after = new Map(rides.map((ride) => [ride.id, JSON.stringify(ride)]));
+  return () => {
+    const unchanged = before.filter((old) => {
+      const now = ledger.rides.find((ride) => ride.id === old.id);
+      return now && JSON.stringify(now) === after.get(old.id);
+    });
+    for (const old of unchanged) Object.assign(ledger.rides.find((r) => r.id === old.id), old);
+    refreshQueueAnalysis(ledger, patterns);
+    return unchanged.length;
+  };
 }
 
 /** Applies what a person changed; see edited(). Throws if the changes make no sense. */
 export function updateRide(ledger, rideId, changes, patterns = null) {
   const ride = ledger.rides.find((r) => r.id === rideId);
   if (!ride) return null;
-  Object.assign(ride, edited(ride, changes));
+  Object.assign(ride, edited(ride, changes, patterns));
   refreshQueueAnalysis(ledger, patterns);
   return ride;
 }

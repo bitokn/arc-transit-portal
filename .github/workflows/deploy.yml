@@ -1,0 +1,84 @@
+name: Deploy Server
+
+# A merge to main updates the server with deploy/update.sh, the same script you can run by hand:
+# it backs up the database, checks that the new version answers, and goes back to the old one if not.
+#
+# Nothing happens until the repository has the three Actions secrets below (README, "Deploy
+# Automatically From main"). They are secrets, not variables, because this repository is public
+# and everybody can read its logs.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "app/**"
+      - "deploy/**"
+      - "requirements.txt"
+      - "requirements.lock"
+      - ".github/workflows/deploy.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-server
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Server Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.11" # what Debian 12 on the server has
+      - run: pip install -r requirements-dev.lock
+      - run: pytest -v
+
+  deploy:
+    name: Update the Server
+    needs: test
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write # signs in to Google Cloud as this workflow, so there is no key to keep
+    env:
+      VM_NAME: ${{ secrets.VM_NAME }}
+      GCP_SERVICE_ACCOUNT: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+      GCP_WIF_PROVIDER: ${{ secrets.GCP_WIF_PROVIDER }}
+    steps:
+      - name: Check the settings
+        id: settings
+        run: |
+          missing=""
+          for name in VM_NAME GCP_SERVICE_ACCOUNT GCP_WIF_PROVIDER; do
+            [ -n "${!name}" ] || missing="$missing $name"
+          done
+          if [ "$missing" = " VM_NAME GCP_SERVICE_ACCOUNT GCP_WIF_PROVIDER" ]; then
+            echo "::notice::Nothing was deployed: this repository has no server set up yet."
+          elif [ -n "$missing" ]; then
+            echo "::error::Nothing was deployed. Missing Actions secrets:$missing"
+            exit 1
+          else
+            project="${GCP_SERVICE_ACCOUNT#*@}"
+            echo "::add-mask::${project%%.*}"
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
+        if: steps.settings.outputs.ready == 'true'
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2
+        if: steps.settings.outputs.ready == 'true'
+        with:
+          version: "570.0.0"
+      - name: Update the server
+        if: steps.settings.outputs.ready == 'true'
+        run: ./deploy/from_github.sh

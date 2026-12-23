@@ -18,6 +18,13 @@ from typing import Any
 
 from app.transit import normalize_stop_name
 
+CLEAR_RIDES = 3
+
+
+def is_clear_favourite(hits: int, total: int) -> bool:
+    """Whether past rides clearly favour an answer: at least 3 rides, and 4 out of 5, gave it."""
+    return hits >= CLEAR_RIDES and hits * 5 >= total * 4
+
 
 class HistoricalAnalyzer:
     """Builds frequency & duration statistics from confirmed, non-guessed rides."""
@@ -99,14 +106,18 @@ class HistoricalAnalyzer:
         start_time: dt.datetime,
         candidates: list[tuple[str, str]],
     ) -> list[dict[str, Any]]:
-        """Scores and ranks (route, direction) candidates using the user's history."""
+        """Scores and ranks (route, direction) candidates using the user's history.
+
+        The first is `strong` if past rides between these stops clearly favour it: those near this
+        time of day if there are enough of them, otherwise all.
+        """
         norm_entry = normalize_stop_name(entry_stop)
         norm_exit = normalize_stop_name(exit_stop)
         hour = start_time.hour
         weekday = start_time.weekday()
         hours_window = [(hour - 1) % 24, hour, (hour + 1) % 24]
 
-        scored: list[tuple[tuple[float, int, str, str], dict[str, Any]]] = []
+        scored: list[tuple[tuple[float, int, str, str], int, int, dict[str, Any]]] = []
         for idx, (route, direction) in enumerate(candidates):
             rd = (route, direction)
             pair_hits = self.pair_counts[(norm_entry, norm_exit)][rd]
@@ -136,12 +147,21 @@ class HistoricalAnalyzer:
                 "score": round(score, 2),
                 "history_count": pair_hits,
                 "reason": ", ".join(reason_parts) if reason_parts else "Schedule match",
+                "strong": False,
             }
             # Negative score for descending sort, then original order as tie-breaker
-            scored.append(((-score, idx, route, direction), item))
+            scored.append(((-score, idx, route, direction), pair_hits, hour_hits, item))
 
         scored.sort(key=lambda x: x[0])
-        return [item for _, item in scored]
+        if scored:
+            _, top_pair_hits, top_hour_hits, top = scored[0]
+            near_this_hour = sum(hour_hits for _, _, hour_hits, _ in scored)
+            if near_this_hour >= CLEAR_RIDES:
+                top["strong"] = is_clear_favourite(top_hour_hits, near_this_hour)
+            else:
+                at_any_hour = sum(pair_hits for _, pair_hits, _, _ in scored)
+                top["strong"] = is_clear_favourite(top_pair_hits, at_any_hour)
+        return [item for _, _, _, item in scored]
 
     def suggest_exit(self, entry_stop: str, start_time: dt.datetime) -> dict[str, Any] | None:
         """Suggests the most frequent (route, direction, exit_stop, median_duration) for entry."""
@@ -184,4 +204,5 @@ class HistoricalAnalyzer:
             "end_time": end_dt.isoformat(timespec="seconds"),
             "duration_seconds": median_sec,
             "sample_count": hit_count,
+            "strong": is_clear_favourite(hit_count, len(candidates)),
         }

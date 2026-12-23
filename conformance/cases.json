@@ -13,6 +13,15 @@
     ["Eaux Claires Transit Centre Bay 12", "eaux claires transit centre", "12"],
     ["", "", ""]
   ],
+  "linked_stops": [
+    {"name": "where a ride can end", "stop": "124 Street & 109A Avenue", "stops": ["107 Street & Jasper Avenue", "University Transit Centre"]},
+    {"name": "the bay and the capitals do not matter", "stop": "107 AVENUE & 142 Street Bay A", "stops": ["Lewis Farms Transit Centre", "West Edmonton Mall Transit Centre"]},
+    {"name": "a loop passes a stop twice", "stop": "Loop Mid Stop", "stops": ["Loop Hub Stop", "University Transit Centre"]},
+    {"name": "where a ride can have begun", "stop": "University Transit Centre Bay D", "before": true, "stops": ["107 Street & Jasper Avenue", "124 Street & 109A Avenue", "Loop Hub Stop", "Loop Mid Stop"]},
+    {"name": "no bus runs from a train station", "stop": "Clareview Station", "is_lrt": false, "stops": []},
+    {"name": "a train stays on its line", "stop": "Mill Woods Stop", "is_lrt": true, "before": true, "contains": "Davies Station"},
+    {"name": "a stop outside the timetable leads nowhere", "stop": "Nowhere Road", "stops": []}
+  ],
   "cases": [
     {
       "name": "one ride",
@@ -184,7 +193,7 @@
       ]
     },
     {
-      "name": "auto-pick settles a shared corridor",
+      "name": "auto-pick asks about a shared corridor when there are no past rides",
       "steps": [
         {"import": [
           "Jan-15-2030,09:20 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
@@ -192,7 +201,7 @@
         ], "options": {"auto_pick_first": true}}
       ],
       "rides": [
-        {"raw_entry_time": "2030-01-15T09:05:00", "status": "confirmed", "route": "7", "direction": "West Edm Mall"}
+        {"raw_entry_time": "2030-01-15T09:05:00", "status": "needs_disambiguation", "route": null, "candidates": ["7 (West Edm Mall)", "901 (West Edm Mall)"], "likely": null}
       ]
     },
     {
@@ -254,6 +263,366 @@
       "rides": [
         {"raw_entry_time": "2030-01-14T09:05:00", "route": "901", "status": "confirmed"},
         {"raw_entry_time": "2030-01-15T09:05:00", "status": "needs_disambiguation", "candidates": ["901 (West Edm Mall)", "7 (West Edm Mall)"]}
+      ]
+    },
+    {
+      "name": "auto-pick settles a shared corridor that past rides clearly favour, as a guess",
+      "steps": [
+        {"import": [
+          "Jan-14-2030,09:20 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-14-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,",
+          "Jan-13-2030,09:20 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-13-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,",
+          "Jan-12-2030,09:20 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-12-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,"
+        ]},
+        {"choose": "2030-01-12T09:05:00", "route": "901", "direction": "West Edm Mall"},
+        {"choose": "2030-01-13T09:05:00", "route": "901", "direction": "West Edm Mall"},
+        {"choose": "2030-01-14T09:05:00", "route": "901", "direction": "West Edm Mall"},
+        {"import": [
+          "Jan-15-2030,09:20 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-15-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,"
+        ], "options": {"auto_pick_first": true}}
+      ],
+      "rides": [
+        {"raw_entry_time": "2030-01-12T09:05:00", "route": "901", "status": "confirmed", "is_guessed": false},
+        {"raw_entry_time": "2030-01-13T09:05:00", "route": "901", "status": "confirmed", "is_guessed": false},
+        {"raw_entry_time": "2030-01-14T09:05:00", "route": "901", "status": "confirmed", "is_guessed": false},
+        {"raw_entry_time": "2030-01-15T09:05:00", "route": "901", "direction": "West Edm Mall", "status": "confirmed", "is_guessed": true, "review_reason": null, "candidates": []}
+      ]
+    },
+    {
+      "name": "a likely route stays a question until someone accepts it",
+      "steps": [
+        {"import": [
+          "Jan-15-2030,09:20 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-15-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,",
+          "Jan-14-2030,09:20 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-14-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,",
+          "Jan-13-2030,09:20 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-13-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,",
+          "Jan-12-2030,09:20 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-12-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,"
+        ]},
+        {"choose": "2030-01-12T09:05:00", "route": "901", "direction": "West Edm Mall"},
+        {"choose": "2030-01-13T09:05:00", "route": "901", "direction": "West Edm Mall"},
+        {"choose": "2030-01-14T09:05:00", "route": "901", "direction": "West Edm Mall"}
+      ],
+      "rides": [
+        {"raw_entry_time": "2030-01-12T09:05:00", "route": "901", "status": "confirmed", "is_guessed": false},
+        {"raw_entry_time": "2030-01-13T09:05:00", "route": "901", "status": "confirmed", "is_guessed": false},
+        {"raw_entry_time": "2030-01-14T09:05:00", "route": "901", "status": "confirmed", "is_guessed": false},
+        {"raw_entry_time": "2030-01-15T09:05:00", "status": "needs_disambiguation", "route": null, "candidates": ["901 (West Edm Mall)", "7 (West Edm Mall)"], "likely": "901 (West Edm Mall)"}
+      ]
+    },
+    {
+      "name": "two past rides are too few to call a route likely",
+      "steps": [
+        {"import": [
+          "Jan-15-2030,09:20 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-15-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,",
+          "Jan-14-2030,09:20 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-14-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,",
+          "Jan-13-2030,09:20 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-13-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,"
+        ]},
+        {"choose": "2030-01-13T09:05:00", "route": "901", "direction": "West Edm Mall"},
+        {"choose": "2030-01-14T09:05:00", "route": "901", "direction": "West Edm Mall"}
+      ],
+      "rides": [
+        {"raw_entry_time": "2030-01-13T09:05:00", "route": "901", "status": "confirmed", "is_guessed": false},
+        {"raw_entry_time": "2030-01-14T09:05:00", "route": "901", "status": "confirmed", "is_guessed": false},
+        {"raw_entry_time": "2030-01-15T09:05:00", "status": "needs_disambiguation", "route": null, "candidates": ["901 (West Edm Mall)", "7 (West Edm Mall)"], "likely": null}
+      ]
+    },
+    {
+      "name": "auto-pick asks when past rides disagree",
+      "steps": [
+        {"import": [
+          "Jan-14-2030,09:20 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-14-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,",
+          "Jan-13-2030,09:20 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-13-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,",
+          "Jan-12-2030,09:20 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-12-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,",
+          "Jan-11-2030,09:20 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-11-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,"
+        ]},
+        {"choose": "2030-01-11T09:05:00", "route": "901", "direction": "West Edm Mall"},
+        {"choose": "2030-01-12T09:05:00", "route": "901", "direction": "West Edm Mall"},
+        {"choose": "2030-01-13T09:05:00", "route": "901", "direction": "West Edm Mall"},
+        {"choose": "2030-01-14T09:05:00", "route": "7", "direction": "West Edm Mall"},
+        {"import": [
+          "Jan-15-2030,09:20 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-15-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,"
+        ], "options": {"auto_pick_first": true}}
+      ],
+      "rides": [
+        {"raw_entry_time": "2030-01-11T09:05:00", "route": "901", "status": "confirmed", "is_guessed": false},
+        {"raw_entry_time": "2030-01-12T09:05:00", "route": "901", "status": "confirmed", "is_guessed": false},
+        {"raw_entry_time": "2030-01-13T09:05:00", "route": "901", "status": "confirmed", "is_guessed": false},
+        {"raw_entry_time": "2030-01-14T09:05:00", "route": "7", "status": "confirmed", "is_guessed": false},
+        {"raw_entry_time": "2030-01-15T09:05:00", "status": "needs_disambiguation", "route": null, "candidates": ["901 (West Edm Mall)", "7 (West Edm Mall)"], "likely": null}
+      ]
+    },
+    {
+      "name": "one past ride in five on another route still leaves a likely one",
+      "steps": [
+        {"import": [
+          "Jan-15-2030,09:20 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-15-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,",
+          "Jan-14-2030,09:20 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-14-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,",
+          "Jan-13-2030,09:20 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-13-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,",
+          "Jan-12-2030,09:20 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-12-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,",
+          "Jan-11-2030,09:20 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-11-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,",
+          "Jan-10-2030,09:20 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-10-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,"
+        ]},
+        {"choose": "2030-01-10T09:05:00", "route": "901", "direction": "West Edm Mall"},
+        {"choose": "2030-01-11T09:05:00", "route": "7", "direction": "West Edm Mall"},
+        {"choose": "2030-01-12T09:05:00", "route": "901", "direction": "West Edm Mall"},
+        {"choose": "2030-01-13T09:05:00", "route": "901", "direction": "West Edm Mall"},
+        {"choose": "2030-01-14T09:05:00", "route": "901", "direction": "West Edm Mall"}
+      ],
+      "rides": [
+        {"raw_entry_time": "2030-01-10T09:05:00", "route": "901", "status": "confirmed", "is_guessed": false},
+        {"raw_entry_time": "2030-01-11T09:05:00", "route": "7", "status": "confirmed", "is_guessed": false},
+        {"raw_entry_time": "2030-01-12T09:05:00", "route": "901", "status": "confirmed", "is_guessed": false},
+        {"raw_entry_time": "2030-01-13T09:05:00", "route": "901", "status": "confirmed", "is_guessed": false},
+        {"raw_entry_time": "2030-01-14T09:05:00", "route": "901", "status": "confirmed", "is_guessed": false},
+        {"raw_entry_time": "2030-01-15T09:05:00", "status": "needs_disambiguation", "route": null, "candidates": ["901 (West Edm Mall)", "7 (West Edm Mall)"], "likely": "901 (West Edm Mall)"}
+      ]
+    },
+    {
+      "name": "past rides near the same time of day decide, if there are enough",
+      "steps": [
+        {"import": [
+          "Jan-14-2030,05:20 PM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-14-2030,05:05 PM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,",
+          "Jan-14-2030,09:20 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-14-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,",
+          "Jan-13-2030,05:20 PM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-13-2030,05:05 PM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,",
+          "Jan-13-2030,09:20 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-13-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,",
+          "Jan-12-2030,05:20 PM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-12-2030,05:05 PM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,",
+          "Jan-12-2030,09:20 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-12-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,",
+          "Jan-11-2030,05:20 PM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-11-2030,05:05 PM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,",
+          "Jan-11-2030,09:20 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-11-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,"
+        ]},
+        {"choose": "2030-01-11T09:05:00", "route": "901", "direction": "West Edm Mall"},
+        {"choose": "2030-01-11T17:05:00", "route": "7", "direction": "West Edm Mall"},
+        {"choose": "2030-01-12T09:05:00", "route": "901", "direction": "West Edm Mall"},
+        {"choose": "2030-01-12T17:05:00", "route": "7", "direction": "West Edm Mall"},
+        {"choose": "2030-01-13T09:05:00", "route": "901", "direction": "West Edm Mall"},
+        {"choose": "2030-01-13T17:05:00", "route": "7", "direction": "West Edm Mall"}
+      ],
+      "rides": [
+        {"raw_entry_time": "2030-01-11T09:05:00", "route": "901", "status": "confirmed", "is_guessed": false},
+        {"raw_entry_time": "2030-01-11T17:05:00", "route": "7", "status": "confirmed", "is_guessed": false},
+        {"raw_entry_time": "2030-01-12T09:05:00", "route": "901", "status": "confirmed", "is_guessed": false},
+        {"raw_entry_time": "2030-01-12T17:05:00", "route": "7", "status": "confirmed", "is_guessed": false},
+        {"raw_entry_time": "2030-01-13T09:05:00", "route": "901", "status": "confirmed", "is_guessed": false},
+        {"raw_entry_time": "2030-01-13T17:05:00", "route": "7", "status": "confirmed", "is_guessed": false},
+        {"raw_entry_time": "2030-01-14T09:05:00", "status": "needs_disambiguation", "route": null, "candidates": ["901 (West Edm Mall)", "7 (West Edm Mall)"], "likely": "901 (West Edm Mall)"},
+        {"raw_entry_time": "2030-01-14T17:05:00", "status": "needs_disambiguation", "route": null, "candidates": ["7 (West Edm Mall)", "901 (West Edm Mall)"], "likely": "7 (West Edm Mall)"}
+      ]
+    },
+    {
+      "name": "guesses do not count as past rides",
+      "steps": [
+        {"import": [
+          "Jan-12-2030,09:20 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-12-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,",
+          "Jan-11-2030,09:20 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-11-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,",
+          "Jan-10-2030,09:20 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-10-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,"
+        ]},
+        {"choose": "2030-01-10T09:05:00", "route": "901", "direction": "West Edm Mall"},
+        {"choose": "2030-01-11T09:05:00", "route": "901", "direction": "West Edm Mall"},
+        {"choose": "2030-01-12T09:05:00", "route": "901", "direction": "West Edm Mall"},
+        {"import": [
+          "Jan-14-2030,09:20 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-14-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,",
+          "Jan-13-2030,09:20 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-13-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,"
+        ], "options": {"auto_pick_first": true}},
+        {"import": [
+          "Jan-16-2030,09:20 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-16-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,",
+          "Jan-15-2030,09:20 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-15-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,"
+        ]},
+        {"choose": "2030-01-15T09:05:00", "route": "7", "direction": "West Edm Mall"}
+      ],
+      "rides": [
+        {"raw_entry_time": "2030-01-10T09:05:00", "route": "901", "status": "confirmed", "is_guessed": false},
+        {"raw_entry_time": "2030-01-11T09:05:00", "route": "901", "status": "confirmed", "is_guessed": false},
+        {"raw_entry_time": "2030-01-12T09:05:00", "route": "901", "status": "confirmed", "is_guessed": false},
+        {"raw_entry_time": "2030-01-13T09:05:00", "route": "901", "status": "confirmed", "is_guessed": true},
+        {"raw_entry_time": "2030-01-14T09:05:00", "route": "901", "status": "confirmed", "is_guessed": true},
+        {"raw_entry_time": "2030-01-15T09:05:00", "route": "7", "status": "confirmed", "is_guessed": false},
+        {"raw_entry_time": "2030-01-16T09:05:00", "status": "needs_disambiguation", "route": null, "candidates": ["901 (West Edm Mall)", "7 (West Edm Mall)"], "likely": null}
+      ]
+    },
+    {
+      "name": "a person who corrects an auto-picked route makes it certain",
+      "steps": [
+        {"import": [
+          "Jan-14-2030,09:20 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-14-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,",
+          "Jan-13-2030,09:20 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-13-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,",
+          "Jan-12-2030,09:20 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-12-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,"
+        ]},
+        {"choose": "2030-01-12T09:05:00", "route": "901", "direction": "West Edm Mall"},
+        {"choose": "2030-01-13T09:05:00", "route": "901", "direction": "West Edm Mall"},
+        {"choose": "2030-01-14T09:05:00", "route": "901", "direction": "West Edm Mall"},
+        {"import": [
+          "Jan-15-2030,09:20 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-15-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,"
+        ], "options": {"auto_pick_first": true}},
+        {"edit": "2030-01-15T09:05:00", "set": {"route": "7"}}
+      ],
+      "rides": [
+        {"raw_entry_time": "2030-01-12T09:05:00", "route": "901", "status": "confirmed", "is_guessed": false},
+        {"raw_entry_time": "2030-01-13T09:05:00", "route": "901", "status": "confirmed", "is_guessed": false},
+        {"raw_entry_time": "2030-01-14T09:05:00", "route": "901", "status": "confirmed", "is_guessed": false},
+        {"raw_entry_time": "2030-01-15T09:05:00", "route": "7", "status": "confirmed", "is_guessed": false}
+      ]
+    },
+    {
+      "name": "a tap that arrives late replaces an auto-picked route",
+      "steps": [
+        {"import": [
+          "Jan-14-2030,09:20 AM,Usage,Pass Use On Exit,West Edmonton Mall Transit Centre,ETS,ETS Local,Pass,,",
+          "Jan-14-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,",
+          "Jan-13-2030,09:20 AM,Usage,Pass Use On Exit,West Edmonton Mall Transit Centre,ETS,ETS Local,Pass,,",
+          "Jan-13-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,",
+          "Jan-12-2030,09:20 AM,Usage,Pass Use On Exit,West Edmonton Mall Transit Centre,ETS,ETS Local,Pass,,",
+          "Jan-12-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,"
+        ]},
+        {"choose": "2030-01-12T09:05:00", "route": "901", "direction": "West Edm Mall"},
+        {"choose": "2030-01-13T09:05:00", "route": "901", "direction": "West Edm Mall"},
+        {"choose": "2030-01-14T09:05:00", "route": "901", "direction": "West Edm Mall"},
+        {"import": [
+          "Jan-15-2030,09:20 AM,Usage,Pass Use On Exit,West Edmonton Mall Transit Centre,ETS,ETS Local,Pass,,",
+          "Jan-15-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,"
+        ], "options": {"auto_pick_first": true}},
+        {"import": [
+          "Jan-15-2030,09:20 AM,Usage,Pass Use On Exit,West Edmonton Mall Transit Centre,ETS,ETS Local,Pass,,",
+          "Jan-15-2030,09:15 AM,Usage,Pass Use On Entry,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-15-2030,09:12 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-15-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,"
+        ]}
+      ],
+      "rides": [
+        {"raw_entry_time": "2030-01-12T09:05:00", "route": "901", "status": "confirmed", "is_guessed": false},
+        {"raw_entry_time": "2030-01-13T09:05:00", "route": "901", "status": "confirmed", "is_guessed": false},
+        {"raw_entry_time": "2030-01-14T09:05:00", "route": "901", "status": "confirmed", "is_guessed": false},
+        {"raw_entry_time": "2030-01-15T09:05:00", "status": "needs_disambiguation", "route": null, "candidates": ["901 (West Edm Mall)", "7 (West Edm Mall)"], "likely": null, "exit_stop": "107 Avenue & 142 Street", "end_time": "2030-01-15T09:12:00", "is_guessed": false},
+        {"raw_entry_time": "2030-01-15T09:15:00", "status": "needs_disambiguation", "route": null, "candidates": ["901 (West Edm Mall)", "7 (West Edm Mall)"], "likely": null}
+      ]
+    },
+    {
+      "name": "every certain ride of an export counts, later ones too",
+      "steps": [
+        {"import": [
+          "Jan-15-2030,09:50 AM,Usage,Pass Use On Exit,University Transit Centre Bay B,ETS,ETS Local,Pass,,",
+          "Jan-15-2030,09:30 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,",
+          "Jan-14-2030,09:50 AM,Usage,Pass Use On Exit,University Transit Centre Bay B,ETS,ETS Local,Pass,,",
+          "Jan-14-2030,09:30 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,",
+          "Jan-13-2030,09:50 AM,Usage,Pass Use On Exit,University Transit Centre Bay B,ETS,ETS Local,Pass,,",
+          "Jan-13-2030,09:30 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,",
+          "Jan-12-2030,09:30 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,"
+        ]}
+      ],
+      "rides": [
+        {"raw_entry_time": "2030-01-12T09:30:00", "status": "incomplete", "route": null, "exit_stop": null, "likely": "5 (Coliseum) to University Transit Centre Bay B"},
+        {"raw_entry_time": "2030-01-13T09:30:00", "route": "5", "status": "confirmed"},
+        {"raw_entry_time": "2030-01-14T09:30:00", "route": "5", "status": "confirmed"},
+        {"raw_entry_time": "2030-01-15T09:30:00", "route": "5", "status": "confirmed"}
+      ]
+    },
+    {
+      "name": "auto-pick leaves a missing exit a question",
+      "steps": [
+        {"import": [
+          "Jan-15-2030,09:30 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,",
+          "Jan-14-2030,09:50 AM,Usage,Pass Use On Exit,University Transit Centre Bay B,ETS,ETS Local,Pass,,",
+          "Jan-14-2030,09:30 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,",
+          "Jan-13-2030,09:50 AM,Usage,Pass Use On Exit,University Transit Centre Bay B,ETS,ETS Local,Pass,,",
+          "Jan-13-2030,09:30 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,",
+          "Jan-12-2030,09:50 AM,Usage,Pass Use On Exit,University Transit Centre Bay B,ETS,ETS Local,Pass,,",
+          "Jan-12-2030,09:30 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,"
+        ], "options": {"auto_pick_first": true}}
+      ],
+      "rides": [
+        {"raw_entry_time": "2030-01-12T09:30:00", "route": "5", "status": "confirmed"},
+        {"raw_entry_time": "2030-01-13T09:30:00", "route": "5", "status": "confirmed"},
+        {"raw_entry_time": "2030-01-14T09:30:00", "route": "5", "status": "confirmed"},
+        {"raw_entry_time": "2030-01-15T09:30:00", "status": "incomplete", "route": null, "exit_stop": null, "likely": "5 (Coliseum) to University Transit Centre Bay B"}
+      ]
+    },
+    {
+      "name": "two past rides are too few to call an exit likely",
+      "steps": [
+        {"import": [
+          "Jan-15-2030,09:30 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,",
+          "Jan-14-2030,09:50 AM,Usage,Pass Use On Exit,University Transit Centre Bay B,ETS,ETS Local,Pass,,",
+          "Jan-14-2030,09:30 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,",
+          "Jan-13-2030,09:50 AM,Usage,Pass Use On Exit,University Transit Centre Bay B,ETS,ETS Local,Pass,,",
+          "Jan-13-2030,09:30 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,"
+        ]}
+      ],
+      "rides": [
+        {"raw_entry_time": "2030-01-13T09:30:00", "route": "5", "status": "confirmed"},
+        {"raw_entry_time": "2030-01-14T09:30:00", "route": "5", "status": "confirmed"},
+        {"raw_entry_time": "2030-01-15T09:30:00", "status": "incomplete", "likely": null}
+      ]
+    },
+    {
+      "name": "an accepted exit does not count as a past ride",
+      "steps": [
+        {"import": [
+          "Jan-14-2030,09:30 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,",
+          "Jan-13-2030,09:50 AM,Usage,Pass Use On Exit,University Transit Centre Bay B,ETS,ETS Local,Pass,,",
+          "Jan-13-2030,09:30 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,",
+          "Jan-12-2030,09:50 AM,Usage,Pass Use On Exit,University Transit Centre Bay B,ETS,ETS Local,Pass,,",
+          "Jan-12-2030,09:30 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,"
+        ]},
+        {"accept_suggestion": "2030-01-14T09:30:00"},
+        {"import": [
+          "Jan-15-2030,09:30 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,"
+        ]}
+      ],
+      "rides": [
+        {"raw_entry_time": "2030-01-12T09:30:00", "route": "5", "status": "confirmed"},
+        {"raw_entry_time": "2030-01-13T09:30:00", "route": "5", "status": "confirmed"},
+        {"raw_entry_time": "2030-01-14T09:30:00", "route": "5", "status": "confirmed", "exit_stop": "University Transit Centre Bay B", "is_guessed": true},
+        {"raw_entry_time": "2030-01-15T09:30:00", "status": "incomplete", "likely": null}
+      ]
+    },
+    {
+      "name": "without past rides there is no guess where a ride ended",
+      "steps": [
+        {"import": [
+          "Jan-15-2030,09:30 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,"
+        ]},
+        {"accept_suggestion": "2030-01-15T09:30:00", "result": "error"}
+      ],
+      "rides": [
+        {"raw_entry_time": "2030-01-15T09:30:00", "status": "incomplete", "route": null, "suggested_exit": null, "likely": null}
       ]
     },
     {
@@ -845,6 +1214,150 @@
       ]
     },
     {
+      "name": "typing where you got off finds the route",
+      "steps": [
+        {"import": [
+          "Jan-15-2030,09:30 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,"
+        ]},
+        {"edit": "2030-01-15T09:30:00", "set": {"exit_stop": "107 Street & Jasper Avenue", "end_time": "2030-01-15T09:43", "status": "confirmed"}}
+      ],
+      "rides": [
+        {"raw_entry_time": "2030-01-15T09:30:00", "exit_stop": "107 Street & Jasper Avenue", "duration_seconds": 780, "route": "5", "direction": "Coliseum", "is_guessed": false, "is_manually_edited": true, "status": "confirmed", "review_reason": null}
+      ]
+    },
+    {
+      "name": "typing where you got off asks for the route if several go there",
+      "steps": [
+        {"import": [
+          "Jan-15-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,"
+        ]},
+        {"edit": "2030-01-15T09:05:00", "set": {"exit_stop": "107 Avenue & 142 Street", "status": "confirmed"}}
+      ],
+      "rides": [
+        {"raw_entry_time": "2030-01-15T09:05:00", "exit_stop": "107 Avenue & 142 Street", "end_time": null, "route": null, "candidates": ["7 (West Edm Mall)", "901 (West Edm Mall)"], "status": "needs_disambiguation", "review_reason": "multiple_routes"}
+      ]
+    },
+    {
+      "name": "typing a stop that no route goes to keeps the stop and says so",
+      "steps": [
+        {"import": [
+          "Jan-15-2030,09:30 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,"
+        ]},
+        {"edit": "2030-01-15T09:30:00", "set": {"exit_stop": "Nowhere Road", "status": "confirmed"}}
+      ],
+      "rides": [
+        {"raw_entry_time": "2030-01-15T09:30:00", "exit_stop": "Nowhere Road", "route": null, "status": "needs_review", "review_reason": "no_matching_route"}
+      ]
+    },
+    {
+      "name": "correcting a placeholder stop finds the route",
+      "steps": [
+        {"import": [
+          "Jan-15-2030,08:58 AM,Usage,Pass Use On Exit,107 Street & Jasper Avenue,ETS,ETS Local,Pass,,",
+          "Jan-15-2030,08:45 AM,Usage,Pass Use On Entry,RSFS Default Location,ETS,ETS Local,Pass,,"
+        ]},
+        {"edit": "2030-01-15T08:45:00", "set": {"entry_stop": "124 Street & 109A Avenue", "status": "confirmed"}}
+      ],
+      "rides": [
+        {"raw_entry_time": "2030-01-15T08:45:00", "entry_stop": "124 Street & 109A Avenue", "route": "5", "direction": "Coliseum", "status": "confirmed", "review_reason": null}
+      ]
+    },
+    {
+      "name": "a train ride is looked up among the trains only",
+      "steps": [
+        {"import": [
+          "Jan-15-2030,09:30 AM,Usage,Pass Use On Entry,Churchill Station,ETS,ETS LRT,Pass,,"
+        ]},
+        {"edit": "2030-01-15T09:30:00", "set": {"exit_stop": "clareview station", "status": "confirmed"}}
+      ],
+      "rides": [
+        {"raw_entry_time": "2030-01-15T09:30:00", "route": "Capital Line", "direction": "Clareview", "status": "confirmed"}
+      ]
+    },
+    {
+      "name": "a tap that arrives later completes a ride whose exit was typed",
+      "steps": [
+        {"import": [
+          "Jan-15-2030,09:30 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,"
+        ]},
+        {"edit": "2030-01-15T09:30:00", "set": {"exit_stop": "107 Street & Jasper Avenue", "status": "confirmed"}},
+        {"import": [
+          "Jan-15-2030,09:42 AM,Usage,Pass Use On Exit,107 Street & Jasper Avenue,ETS,ETS Local,Pass,,",
+          "Jan-15-2030,09:30 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,"
+        ]}
+      ],
+      "rides": [
+        {"raw_entry_time": "2030-01-15T09:30:00", "exit_stop": "107 Street & Jasper Avenue", "end_time": "2030-01-15T09:42:00", "duration_seconds": 720, "route": "5", "status": "confirmed"}
+      ]
+    },
+    {
+      "name": "a person can say that the times of a long ride are right",
+      "steps": [
+        {"import": [
+          "Jan-15-2030,02:45 PM,Usage,Pass Use On Exit,107 Street & Jasper Avenue,ETS,ETS Local,Pass,,",
+          "Jan-15-2030,08:45 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,"
+        ]},
+        {"edit": "2030-01-15T08:45:00", "set": {"status": "confirmed"}}
+      ],
+      "rides": [
+        {"raw_entry_time": "2030-01-15T08:45:00", "duration_seconds": 21600, "route": "5", "direction": "Coliseum", "status": "confirmed", "review_reason": null}
+      ]
+    },
+    {
+      "name": "a note leaves the question about a long ride open",
+      "steps": [
+        {"import": [
+          "Jan-15-2030,02:45 PM,Usage,Pass Use On Exit,107 Street & Jasper Avenue,ETS,ETS Local,Pass,,",
+          "Jan-15-2030,08:45 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,"
+        ]},
+        {"edit": "2030-01-15T08:45:00", "set": {"note": "fell asleep"}}
+      ],
+      "rides": [
+        {"raw_entry_time": "2030-01-15T08:45:00", "note": "fell asleep", "route": null, "status": "needs_review", "review_reason": "unusual_duration"}
+      ]
+    },
+    {
+      "name": "asking again about an answered ride brings its question back",
+      "steps": [
+        {"import": [
+          "Jan-15-2030,09:20 AM,Usage,Pass Use On Exit,107 Avenue & 142 Street,ETS,ETS Local,Pass,,",
+          "Jan-15-2030,09:05 AM,Usage,Pass Use On Entry,107 Avenue & 124 Street,ETS,ETS Local,Pass,,"
+        ]},
+        {"choose": "2030-01-15T09:05:00", "route": "7", "direction": "West Edm Mall"},
+        {"edit": "2030-01-15T09:05:00", "set": {"route": null, "direction": null, "status": "needs_disambiguation"}}
+      ],
+      "rides": [
+        {"raw_entry_time": "2030-01-15T09:05:00", "route": null, "direction": null, "candidates": ["7 (West Edm Mall)", "901 (West Edm Mall)"], "is_manually_edited": false, "status": "needs_disambiguation", "review_reason": "multiple_routes"}
+      ]
+    },
+    {
+      "name": "asking again about a long ride checks its times again",
+      "steps": [
+        {"import": [
+          "Jan-15-2030,02:45 PM,Usage,Pass Use On Exit,107 Street & Jasper Avenue,ETS,ETS Local,Pass,,",
+          "Jan-15-2030,08:45 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,"
+        ]},
+        {"edit": "2030-01-15T08:45:00", "set": {"status": "confirmed"}},
+        {"edit": "2030-01-15T08:45:00", "set": {"route": null, "direction": null, "status": "needs_review"}}
+      ],
+      "rides": [
+        {"raw_entry_time": "2030-01-15T08:45:00", "route": null, "is_manually_edited": false, "status": "needs_review", "review_reason": "unusual_duration"}
+      ]
+    },
+    {
+      "name": "asking again takes a typed exit out and keeps the note",
+      "steps": [
+        {"import": [
+          "Jan-15-2030,09:30 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,"
+        ]},
+        {"edit": "2030-01-15T09:30:00", "set": {"exit_stop": "107 Street & Jasper Avenue", "end_time": "2030-01-15T09:43", "note": "rode with Sam", "status": "confirmed"}},
+        {"edit": "2030-01-15T09:30:00", "set": {"route": null, "direction": null, "exit_stop": null, "end_time": null, "status": "incomplete"}}
+      ],
+      "rides": [
+        {"raw_entry_time": "2030-01-15T09:30:00", "route": null, "exit_stop": null, "end_time": null, "duration_seconds": null, "note": "rode with Sam", "is_manually_edited": true, "status": "incomplete", "review_reason": "missing_exit_tap"}
+      ]
+    },
+    {
       "name": "a ride can be confirmed without an exit",
       "steps": [
         {"import": [
@@ -876,6 +1389,29 @@
       "rides": [
         {"raw_entry_time": "2030-01-14T09:30:00", "status": "confirmed", "route": "5"},
         {"raw_entry_time": "2030-01-15T09:30:00", "route": "5", "exit_stop": "Loop Mid Stop", "end_time": "2030-01-15T09:55:00", "duration_seconds": 1500, "is_guessed": false, "status": "confirmed"}
+      ]
+    },
+    {
+      "name": "an accepted guess that is put back after a correction is a guess again",
+      "steps": [
+        {"import": [
+          "Jan-14-2030,09:50 AM,Usage,Pass Use On Exit,University Transit Centre Bay B,ETS,ETS Local,Pass,,",
+          "Jan-14-2030,09:30 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,"
+        ]},
+        {"import": [
+          "Jan-15-2030,09:30 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,"
+        ]},
+        {"accept_suggestion": "2030-01-15T09:30:00"},
+        {"edit": "2030-01-15T09:30:00", "set": {"exit_stop": "Loop Mid Stop", "status": "confirmed"}},
+        {"edit": "2030-01-15T09:30:00", "set": {"exit_stop": "University Transit Centre Bay B", "is_guessed": true, "status": "confirmed"}},
+        {"import": [
+          "Jan-15-2030,09:42 AM,Usage,Pass Use On Exit,107 Street & Jasper Avenue,ETS,ETS Local,Pass,,",
+          "Jan-15-2030,09:30 AM,Usage,Pass Use On Entry,124 Street & 109A Avenue,ETS,ETS Local,Pass,,"
+        ]}
+      ],
+      "rides": [
+        {"raw_entry_time": "2030-01-14T09:30:00", "status": "confirmed", "route": "5"},
+        {"raw_entry_time": "2030-01-15T09:30:00", "route": "5", "exit_stop": "107 Street & Jasper Avenue", "end_time": "2030-01-15T09:42:00", "is_guessed": false, "status": "confirmed"}
       ]
     },
     {

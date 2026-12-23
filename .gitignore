@@ -25,6 +25,8 @@ gtfs_cache/
 !demo/data/*.csv
 !demo/data/*.json
 *.png
+!demo/data/*.png
+!app/static/*.png
 *legacy*data*.json
 transaction_export*.csv
 route_choices.json

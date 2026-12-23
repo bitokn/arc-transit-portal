@@ -19,18 +19,12 @@ from app.arc_client import (
 from app.config import Settings
 from app.db import Database, make_raw_tap_key
 from app.gtfs import TimetableArchive, load_timetable_archive
-from app.ride_rules import knows_more, with_exit_tap
-from app.transit import (
-    RoutePattern,
-    find_matching_routes,
-    is_suspicious_stop,
-    normalize_stop_name,
-)
+from app.ride_rules import Ride, knows_more, matched, seconds_between, with_exit_tap
+from app.transit import RoutePattern, find_matching_routes, linked_stops, normalize_stop_name
 
 logger = logging.getLogger(__name__)
 
 FETCH_MARGIN = dt.timedelta(days=1)
-MAX_NORMAL_RIDE_SECONDS = 3 * 3600
 LOCKOUT_KV_KEY = "myarc_auth_cooldown_until"
 
 
@@ -139,8 +133,6 @@ def refresh_queue_analysis(db: Database, user_id: int) -> None:
         rides = db.list_rides(user_id)
         analyzer = HistoricalAnalyzer(rides)
         for ride in rides:
-            if ride["is_manually_edited"]:
-                continue
             fresh = ride
             if ride["status"] == "incomplete":
                 try:
@@ -162,6 +154,27 @@ def refresh_queue_analysis(db: Database, user_id: int) -> None:
                 fresh = ride | {"candidate_routes": ranked}
             if fresh != ride:
                 db.save_ride(fresh)
+
+
+def pick_likely_routes(db: Database, user_id: int, ride_ids: set[int]) -> None:
+    """Settles those of the rides where past rides clearly favour a route. They stay marked as
+    guesses, so that a wrong one does not count as a past ride."""
+    for ride in db.list_rides(user_id):
+        choices = ride["candidate_routes"]
+        if ride["id"] not in ride_ids or ride["status"] != "needs_disambiguation":
+            continue
+        if choices and choices[0].get("strong"):
+            db.save_ride(
+                ride
+                | {
+                    "route": choices[0]["route"],
+                    "direction": choices[0]["direction"],
+                    "status": "confirmed",
+                    "is_guessed": True,
+                    "review_reason": None,
+                    "candidate_routes": [],
+                }
+            )
 
 
 def compute_default_fetch_range(
@@ -356,15 +369,9 @@ def ingest_arc_csvs(
                 error_message=msg,
             )
 
-        # Build historical analyzer from existing confirmed rides
-        all_existing = db.list_rides(user_id, include_deleted=False)
-        analyzer = HistoricalAnalyzer(all_existing)
-
         added = 0
         upgraded = 0
         skipped = 0
-        disambiguate_count = 0
-        review_count = 0
         out_of_range_bus = 0
         log_lines: list[str] = [f"Source: {source_name}"]
         if len(csv_exports) > 1:
@@ -382,11 +389,7 @@ def ingest_arc_csvs(
             else:
                 assert patterns_override is not None
                 ride_patterns = patterns_override
-            incoming.append(
-                classify_paired_tap(
-                    p, ride_patterns, analyzer, auto_pick_first=auto_pick_first, source=trigger_type
-                )
-            )
+            incoming.append(classify_paired_tap(p, ride_patterns, source=trigger_type))
         if archive is not None and out_of_range_bus > 0:
             noun = "bus ride falls" if out_of_range_bus == 1 else "bus rides fall"
             log_lines.append(
@@ -395,6 +398,7 @@ def ingest_arc_csvs(
             )
         incoming_keys = {_raw_key(ride) for ride in incoming}
 
+        changed: list[tuple[str, int]] = []  # what happened to which ride, for the log
         with db.batch():
             for ride in incoming:
                 if db.get_ride_by_raw_key(user_id, _raw_key(ride)) or (
@@ -410,7 +414,7 @@ def ingest_arc_csvs(
                 if stored is None:
                     saved = db.insert_ride(user_id, ride)
                     added += 1
-                    log_lines.append(f"  [new]      {format_ride_line(saved)}")
+                    changed.append(("  [new]      ", saved["id"]))
                 elif not knows_more(ride, stored):
                     skipped += 1
                     continue
@@ -422,13 +426,18 @@ def ingest_arc_csvs(
                         skipped += 1
                         continue
                     upgraded += 1
-                    log_lines.append(f"  [upgraded] {format_ride_line(saved)}")
+                    changed.append(("  [upgraded] ", saved["id"]))
 
-                if saved["status"] == "needs_disambiguation":
-                    disambiguate_count += 1
-                elif saved["status"] in {"needs_review", "incomplete"}:
-                    review_count += 1
+            # Every certain ride is saved now, so the unclear ones can be judged by all of them.
             refresh_queue_analysis(db, user_id)
+            if auto_pick_first:
+                pick_likely_routes(db, user_id, {ride_id for _, ride_id in changed})
+            by_id = {ride["id"]: ride for ride in db.list_rides(user_id)}
+
+        rides = [by_id[ride_id] for _, ride_id in changed]
+        log_lines.extend(f"{label}{format_ride_line(by_id[ride_id])}" for label, ride_id in changed)
+        disambiguate_count = sum(r["status"] == "needs_disambiguation" for r in rides)
+        review_count = sum(r["status"] in {"needs_review", "incomplete"} for r in rides)
 
         headline = (
             f"Summary: {added} new, {upgraded} upgraded, {skipped} already recorded"
@@ -464,98 +473,58 @@ def _raw_key(ride: dict[str, Any]) -> str:
     )
 
 
+def _is_lrt(ride: Ride) -> bool | None:
+    return ride["service_type"] == "ETS LRT" if ride["service_type"] else None
+
+
+def routes_for(ride: Ride, patterns: list[RoutePattern]) -> list[tuple[str, str]]:
+    """Every (route, direction) that runs from where the ride began to where it ended."""
+    return find_matching_routes(
+        ride["entry_stop"], ride["exit_stop"], patterns, is_lrt=_is_lrt(ride)
+    )
+
+
+def ride_choices(ride: Ride, patterns: list[RoutePattern]) -> dict[str, list[Any]]:
+    """What a person can pick from to complete a ride, limited to what its other stop allows."""
+    is_lrt = _is_lrt(ride)
+    fitting = [p for p in patterns if is_lrt is None or p.is_lrt == is_lrt]
+    routes = dict.fromkeys((p.route, p.direction) for p in fitting)
+    return {
+        "exit_stops": linked_stops(ride["entry_stop"], fitting),
+        "entry_stops": linked_stops(ride["exit_stop"] or "", fitting, before=True),
+        "routes": [{"route": route, "direction": direction} for route, direction in routes],
+    }
+
+
 def classify_paired_tap(
-    p: PairedTap,
-    patterns: list[RoutePattern],
-    analyzer: HistoricalAnalyzer,
-    *,
-    source: str,
-    auto_pick_first: bool = False,
+    p: PairedTap, patterns: list[RoutePattern], *, source: str
 ) -> dict[str, Any]:
-    """Matches one ride to the routes that serve it, or says why it needs a person's answer."""
+    """Matches one ride to the routes that serve it, or says why it needs a person's answer.
+
+    Past rides have no say yet: refresh_queue_analysis ranks the answers once every certain ride is
+    saved.
+    """
     entry_iso = p.entry.timestamp.isoformat(timespec="seconds")
-    base: dict[str, Any] = {
+    exit_stop = p.exit.location if p.exit else None
+    exit_iso = p.exit.timestamp.isoformat(timespec="seconds") if p.exit else None
+    taps: dict[str, Any] = {
         "raw_entry_stop": p.entry.location,
         "raw_entry_time": entry_iso,
-        "raw_exit_stop": p.exit.location if p.exit else None,
-        "raw_exit_time": p.exit.timestamp.isoformat(timespec="seconds") if p.exit else None,
+        "raw_exit_stop": exit_stop,
+        "raw_exit_time": exit_iso,
         "service_type": p.entry.service_type,
         "entry_stop": p.entry.location,
-        "exit_stop": p.exit.location if p.exit else None,
+        "exit_stop": exit_stop,
         "start_time": entry_iso,
-        "end_time": p.exit.timestamp.isoformat(timespec="seconds") if p.exit else None,
-        "duration_seconds": None,
+        "end_time": exit_iso,
+        "duration_seconds": seconds_between(entry_iso, exit_iso),
         "is_guessed": False,
-        "route": None,
-        "direction": None,
-        "candidate_routes": [],
-        "suggested_exit": None,
-        "review_reason": None,
+        "review_reason": "missing_tap_fare" if p.is_missing_fare else None,
         "note": "",
         "is_manually_edited": False,
         "source": source,
     }
-
-    # Case A: Missing exit tap (or Arc "missing tap" fare)
-    if p.exit is None:
-        suggestion = analyzer.suggest_exit(p.entry.location, p.entry.timestamp)
-        base["status"] = "incomplete"
-        base["review_reason"] = "missing_tap_fare" if p.is_missing_fare else "missing_exit_tap"
-        base["suggested_exit"] = suggestion
-        return base
-
-    duration_sec = int((p.exit.timestamp - p.entry.timestamp).total_seconds())
-    base["duration_seconds"] = duration_sec
-
-    # Case B: Broken Arc terminal GPS / impossible ride checks
-    if is_suspicious_stop(p.entry.location) or is_suspicious_stop(p.exit.location):
-        base["status"] = "needs_review"
-        base["review_reason"] = "suspicious_stop"
-        return base
-
-    if normalize_stop_name(p.entry.location) == normalize_stop_name(p.exit.location):
-        base["status"] = "needs_review"
-        base["review_reason"] = "same_entry_exit"
-        return base
-
-    if duration_sec < 0 or duration_sec > MAX_NORMAL_RIDE_SECONDS:
-        base["status"] = "needs_review"
-        base["review_reason"] = "unusual_duration"
-        return base
-
-    # Case C: Match against GTFS bus patterns + LRT lines
-    candidates = find_matching_routes(
-        p.entry.location,
-        p.exit.location,
-        patterns,
-        is_lrt=p.entry.is_lrt if p.entry.service_type else None,
-    )
-
-    if len(candidates) == 1:
-        route, direction = candidates[0]
-        base["route"] = route
-        base["direction"] = direction
-        base["status"] = "confirmed"
-        return base
-
-    if len(candidates) > 1:
-        ranked = analyzer.rank_candidates(
-            p.entry.location, p.exit.location, p.entry.timestamp, candidates
-        )
-        if auto_pick_first:
-            base["route"] = ranked[0]["route"]
-            base["direction"] = ranked[0]["direction"]
-            base["status"] = "confirmed"
-            return base
-        base["status"] = "needs_disambiguation"
-        base["candidate_routes"] = ranked
-        base["review_reason"] = "multiple_routes"
-        return base
-
-    # Case D: Zero matching routes
-    base["status"] = "needs_review"
-    base["review_reason"] = "no_matching_route"
-    return base
+    return matched(taps, lambda ride: routes_for(ride, patterns))
 
 
 def run_arc_fetch_sync(

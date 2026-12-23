@@ -9,13 +9,15 @@
       "stops": [
         "Capilano Transit Centre Bay B",
         "107 Street & 82 Avenue",
-        "University Transit Centre Bay D"
+        "University Transit Centre Bay D",
+        "West Edmonton Mall Transit Centre Bay A"
       ]
     },
     {
       "route": "4",
       "dir": "Capilano",
       "stops": [
+        "West Edmonton Mall Transit Centre Bay A",
         "University Transit Centre Bay B",
         "107 Street & 82 Avenue",
         "Capilano Transit Centre Bay A"

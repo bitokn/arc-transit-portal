@@ -1,7 +1,6 @@
 /**
- * Historical analyzer ported from app/analyzer.py.
- * Ranks ambiguous candidate routes by personal stop-pair/time/weekday history
- * and computes 1-click missing tap-off suggestions with median trip durations.
+ * What a rider's past rides say about an unclear one. Same rules as app/analyzer.py.
+ * Only confirmed rides count, and never a guess: otherwise one wrong guess would back the next.
  */
 
 import { addSecondsToIsoLocal, parseIsoLocal } from "./arc_csv.js";
@@ -29,16 +28,23 @@ function computeMedianRounded(values) {
   return Math.round((sorted[mid - 1] + sorted[mid]) / 2);
 }
 
+const CLEAR_RIDES = 3;
+
+/** Whether past rides clearly favour an answer: at least 3 rides, and 4 out of 5, gave it. */
+export function isClearFavourite(hits, total) {
+  return hits >= CLEAR_RIDES && hits * 5 >= total * 4;
+}
+
 export class HistoricalAnalyzer {
   constructor(rides = []) {
     this.pairCounts = new Map(); // "normEntry|normExit" -> Map("route\0dir" -> count)
     this.pairHourCounts = new Map(); // "normEntry|normExit|hour" -> Map("route\0dir" -> count)
     this.pairWeekdayCounts = new Map(); // "normEntry|normExit|weekday" -> Map("route\0dir" -> count)
     this.routeCounts = new Map(); // "route\0dir" -> count
-    this.stopRouteCounts = new Map(); // "normEntry|route|dir" -> weight (for single-tapper priors)
 
     this.exitByStopHour = new Map(); // "normEntry|hour" -> Array<{route, direction, exitStop, durationSeconds}>
     this.exitByStop = new Map(); // "normEntry" -> Array<{route, direction, exitStop, durationSeconds}>
+    this.pairSeconds = new Map(); // "normEntry|normExit" -> Array<durationSeconds>
 
     this._build(rides);
   }
@@ -73,9 +79,6 @@ export class HistoricalAnalyzer {
       incCounter(this.pairWeekdayCounts, `${pairKey}|${startDt.weekday}`, rdKey);
       this.routeCounts.set(rdKey, (this.routeCounts.get(rdKey) || 0) + 1);
 
-      const srKey = `${normEntry}|${route}|${direction}`;
-      this.stopRouteCounts.set(srKey, (this.stopRouteCounts.get(srKey) || 0) + 3);
-
       if (
         durationSec !== null &&
         durationSec !== undefined &&
@@ -94,10 +97,23 @@ export class HistoricalAnalyzer {
 
         if (!this.exitByStop.has(normEntry)) this.exitByStop.set(normEntry, []);
         this.exitByStop.get(normEntry).push(entry);
+
+        if (!this.pairSeconds.has(pairKey)) this.pairSeconds.set(pairKey, []);
+        this.pairSeconds.get(pairKey).push(entry.durationSeconds);
       }
     }
   }
 
+  /** How long this ride usually takes, or null if none is known. */
+  usualSeconds(entryStop, exitStop) {
+    const known = this.pairSeconds.get(`${normalizeStopName(entryStop)}|${normalizeStopName(exitStop)}`);
+    return known ? computeMedianRounded(known) : null;
+  }
+
+  /**
+   * The routes, best first. The first is `strong` if past rides between these stops clearly favour
+   * it: those near this time of day if there are enough of them, otherwise all.
+   */
   rankCandidates(entryStop, exitStop, startTimeIso, candidates) {
     const startDt = parseIsoLocal(startTimeIso);
     const normEntry = normalizeStopName(entryStop);
@@ -133,12 +149,15 @@ export class HistoricalAnalyzer {
 
       return {
         idx,
+        pairHits,
+        hourHits,
         item: {
           route,
           direction,
           score: Math.round(score * 100) / 100,
           history_count: pairHits,
           reason: reasonParts.length > 0 ? reasonParts.join(", ") : "Schedule match",
+          strong: false,
         },
       };
     });
@@ -150,6 +169,11 @@ export class HistoricalAnalyzer {
       return a.item.direction < b.item.direction ? -1 : a.item.direction > b.item.direction ? 1 : 0;
     });
 
+    if (scored.length > 0) {
+      const total = (hits) => scored.reduce((sum, s) => sum + s[hits], 0);
+      const hits = total("hourHits") >= CLEAR_RIDES ? "hourHits" : "pairHits";
+      scored[0].item.strong = isClearFavourite(scored[0][hits], total(hits));
+    }
     return scored.map((s) => s.item);
   }
 
@@ -212,6 +236,7 @@ export class HistoricalAnalyzer {
       end_time: endIso,
       duration_seconds: medianSec,
       sample_count: hitCount,
+      strong: isClearFavourite(hitCount, candidates.length),
     };
   }
 }

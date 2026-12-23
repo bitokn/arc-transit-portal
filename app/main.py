@@ -34,7 +34,7 @@ from app.calendar_render import (
 )
 from app.config import Settings, load_settings
 from app.db import Database
-from app.gtfs import GTFSError, get_cache_status, load_all_patterns
+from app.gtfs import GTFSError, get_cache_status, load_all_patterns, load_timetable_archive
 from app.legacy_import import (
     import_corrections_csv,
     import_legacy_bundle_json,
@@ -47,7 +47,7 @@ from app.limits import (
     BodyLimitMiddleware,
     read_upload,
 )
-from app.ride_rules import InvalidEdit
+from app.ride_rules import InvalidEdit, Ride
 from app.security import SecurityHeadersMiddleware
 from app.sync_service import (
     check_myarc_cooldown,
@@ -56,8 +56,11 @@ from app.sync_service import (
     format_ride_line,
     ingest_arc_csv,
     refresh_queue_analysis,
+    ride_choices,
+    routes_for,
     run_arc_fetch_sync,
 )
+from app.transit import RoutePattern
 from app.widget import build_widget_payload, render_widget_calendar_strip_png
 
 logger = logging.getLogger(__name__)
@@ -108,19 +111,36 @@ class RidePatchRequest(BaseModel):
     start_time: str | None = None
     end_time: str | None = None
     note: str | None = None
+    is_guessed: bool | None = None
     status: (
         Literal["confirmed", "needs_disambiguation", "needs_review", "incomplete", "deleted"] | None
     ) = None
 
 
+class _PortalFiles(StaticFiles):
+    """The portal's own CSS, scripts and fonts. Browsers may keep them but must ask whether they
+    changed, so an update never mixes a new page with old styles."""
+
+    def file_response(self, *args: Any, **kwargs: Any) -> Response:
+        response = super().file_response(*args, **kwargs)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
 def _message_page(title: str, text: str, *links: tuple[str, str], status_code: int) -> HTMLResponse:
     """Small HTML page. Every value is escaped here, so callers can pass outside text safely."""
     link_html = "".join(
-        f'<p><a href="{escape(href)}">{escape(label)}</a></p>' for href, label in links
+        f'<a class="btn btn-lg" href="{escape(href)}">{escape(label)}</a>' for href, label in links
     )
     return HTMLResponse(
-        f'<!doctype html><html lang="en"><meta charset="utf-8"><title>{escape(title)}</title>'
-        f"<h1>{escape(title)}</h1><p>{escape(text)}</p>{link_html}</html>",
+        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        f"<title>{escape(title)}</title>"
+        '<link rel="icon" href="/static/icon.svg" type="image/svg+xml">'
+        '<link rel="stylesheet" href="/static/styles.css?v=2"></head>'
+        '<body><main class="gate"><section class="gate-card">'
+        f"<h1>{escape(title)}</h1><p>{escape(text)}</p>{link_html}"
+        "</section></main></body></html>",
         status_code=status_code,
     )
 
@@ -212,7 +232,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.auth = auth
 
     if STATIC_DIR.exists():
-        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+        app.mount("/static", _PortalFiles(directory=str(STATIC_DIR)), name="static")
 
     def current_user(request: Request) -> dict[str, Any]:
         return auth.require_user(request)
@@ -361,7 +381,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             code_shown = error if _OAUTH_ERROR_CODE.fullmatch(error) else "unknown_error"
             return _message_page(
                 "Sign-in cancelled",
-                f"Google returned: {code_shown}",
+                f"Google did not sign you in ({code_shown}). You can try again.",
                 ("/", "Back to portal"),
                 status_code=400,
             )
@@ -498,6 +518,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def api_queue(user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
         return {"rides": db.list_queue_rides(user["id"])}
 
+    def saved_patterns(ride: Ride) -> list[RoutePattern]:
+        """The timetable of the ride's day, as far as it is saved. Never waits for a download."""
+        timetables = load_timetable_archive(cfg.gtfs_cache_dir, download=False)
+        patterns, _ = timetables.patterns_for_date(dt.date.fromisoformat(ride["start_time"][:10]))
+        return patterns
+
+    def find_routes(ride: Ride) -> list[tuple[str, str]]:
+        return routes_for(ride, saved_patterns(ride))
+
     @app.get("/api/rides")
     def api_rides(
         month: str | None = Query(None, pattern=r"^\d{4}-\d{2}$"),
@@ -513,6 +542,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             order_desc=False,
         )
         return {"rides": rides, "count": len(rides)}
+
+    @app.get("/api/rides/{ride_id}/choices")
+    def api_ride_choices(
+        ride_id: int,
+        user: dict[str, Any] = Depends(current_user),
+    ) -> dict[str, Any]:
+        """What the timetable offers as answers about a ride: stops it can have begun or ended at,
+        and all routes."""
+        ride = db.get_ride(user["id"], ride_id)
+        if not ride:
+            raise HTTPException(status_code=404, detail="Ride not found.")
+        return ride_choices(ride, saved_patterns(ride))
 
     @app.get("/api/rides/text")
     def api_rides_text(
@@ -582,9 +623,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         user: dict[str, Any] = Depends(current_user),
     ) -> dict[str, Any]:
         changes = body.model_dump(exclude_unset=True)
-        if changes.get("status", "") is None:
-            del changes["status"]
-        updated = db.update_ride(user["id"], ride_id, changes)
+        for field in ("status", "is_guessed"):
+            if changes.get(field, "") is None:
+                del changes[field]
+        updated = db.update_ride(user["id"], ride_id, changes, find_routes)
         if not updated:
             raise HTTPException(status_code=404, detail="Ride not found.")
         refresh_queue_analysis(db, user["id"])

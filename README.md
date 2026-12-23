@@ -15,8 +15,8 @@ Access it from any device where you are signed into Google to run `transit` sync
 - **myarc.ca ±1h time-shift protection:** blocks and warns if an export's timestamps are shifted ±60 minutes relative to your saved history so shifted duplicates are never written.
 - **Strict route matching:**
   - Uses Arc's `Service Type` (`ETS LRT` vs `ETS Local`) to prevent bus/LRT cross-matches.
-  - Rejects `entry == exit`, handles loop routes across all stop occurrences, and flags `RSFS Default Location` / impossible durations into the **Needs Your Answer** review queue.
-- **History-ranked disambiguation & missing-tap suggestions:** candidate routes are ranked by your personal riding frequency (stop pair, hour window, weekday), and missing tap-offs show a 1-click historical exit suggestion.
+  - Rejects `entry == exit`, handles loop routes across all stop occurrences, and asks you about `RSFS Default Location` taps and impossible durations instead of guessing.
+- **Guesses that stay guesses:** candidate routes are ranked by your own past rides (stop pair, hour, weekday). The public page also guesses a missing exit from where you got on next, however long the gap. A guess counts as likely only if one route fits or your past rides clearly favour one (at least 3 rides, and 4 of 5). Nothing is filled in until you accept it, accepted guesses stay marked, a real exit tap replaces them, and no guess is ever used as history for the next one.
 - **Low-RAM PNG calendar renderer:** renders monthly calendar PNGs with **Pillow** (~10 MB RAM) instead of Matplotlib (~154 MB RAM), preserving the exact per-month color palette, route sort order, and +40% direction shading from `visualize_calendar.py`.
 - **Google OAuth2 (PKCE) with strict email allowlist:** locked to `ALLOWED_GOOGLE_EMAILS`, with a `users` table and `user_id` foreign keys ready for multi-user support later.
 - **Explicit `America/Edmonton` timezone:** fetch windows and month boundaries never drift on a UTC Linux VM.
@@ -126,6 +126,26 @@ gcloud compute ssh <your-vm> --zone=us-central1-a \
   --command='sudo cat /opt/bus-tracker/data/bus_tracker.backup.db && sudo rm -f /opt/bus-tracker/data/bus_tracker.backup.db' \
   > ./bus_tracker.backup.db
 ```
+
+### 4. Deploy Automatically From `main` (Optional)
+
+`.github/workflows/deploy.yml` runs `deploy/update.sh` whenever a merge to `main` changes what is on the server. It tests the code first. If the new version does not answer, the server goes back to the old one and the run fails. You can also start it by hand: **Actions → Deploy Server → Run workflow**.
+
+It does nothing until the repository has these secrets (**Settings → Secrets and variables → Actions**). Use secrets, not variables: everybody can read the logs of a public repository.
+
+| Secret | Value |
+| --- | --- |
+| `VM_NAME` | Name of the VM |
+| `GCP_SERVICE_ACCOUNT` | Email of a Google service account that is only for these deploys |
+| `GCP_WIF_PROVIDER` | Full name of a Workload Identity Federation provider: `projects/…/providers/…` |
+
+The provider lets GitHub sign in without a stored key. Let it accept this one workflow and nothing else:
+
+```
+assertion.repository_owner_id == '<your GitHub user number>' && assertion.workflow_ref == '<owner>/<repo>/.github/workflows/deploy.yml@refs/heads/main'
+```
+
+The service account must be usable through that provider (`roles/iam.workloadIdentityUser`) and needs three roles: `roles/compute.viewer` on the project, `roles/compute.instanceAdmin.v1` on the VM, and `roles/iam.serviceAccountUser` on the VM's own service account. It has sudo on the VM, so whoever can merge to `main` controls the server.
 
 ---
 

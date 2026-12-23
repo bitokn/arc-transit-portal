@@ -11,7 +11,13 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.calendar_render import build_month_calendar_payload_from_rides
-from app.transit import extract_bay, normalize_stop_name
+from app.transit import (
+    RoutePattern,
+    build_lrt_patterns,
+    extract_bay,
+    linked_stops,
+    normalize_stop_name,
+)
 from tests.helpers import ARC_HEADER, signed_in_client
 
 SUITE = json.loads(
@@ -62,9 +68,22 @@ class Server:
         return "ok" if resp.status_code == 200 else "error"
 
 
+def _likely(ride: dict[str, Any]) -> str | None:
+    """The strong guess for a waiting ride."""
+    if ride["status"] == "incomplete":
+        guess = ride["suggested_exit"]
+        to_stop = f" to {guess['exit_stop']}" if guess else ""
+    else:
+        guess = next(iter(ride["candidate_routes"]), None)
+        to_stop = ""
+    if not guess or not guess["strong"]:
+        return None
+    return f"{guess['route']} ({guess['direction']}){to_stop}"
+
+
 def _seen(ride: dict[str, Any], expected: dict[str, Any]) -> dict[str, Any]:
     names = [f"{c['route']} ({c['direction']})" for c in ride["candidate_routes"]]
-    return {key: ({"candidates": names} | ride)[key] for key in expected}
+    return {key: ({"candidates": names, "likely": _likely(ride)} | ride)[key] for key in expected}
 
 
 @pytest.mark.parametrize("case", SUITE["cases"], ids=lambda case: case["name"])
@@ -80,6 +99,15 @@ def test_case(case: dict[str, Any], tmp_path: Path):
 @pytest.mark.parametrize(("name", "normalized", "bay"), SUITE["stop_names"])
 def test_stop_names(name: str, normalized: str, bay: str):
     assert (normalize_stop_name(name), extract_bay(name)) == (normalized, bay)
+
+
+@pytest.mark.parametrize("case", SUITE["linked_stops"], ids=lambda case: case["name"])
+def test_linked_stops(case: dict[str, Any]):
+    patterns = [RoutePattern.create(p["route"], p["dir"], p["stops"]) for p in SUITE["patterns"]]
+    patterns += build_lrt_patterns()
+    options = {key: case[key] for key in ("is_lrt", "before") if key in case}
+    stops = linked_stops(case["stop"], patterns, **options)
+    assert case["contains"] in stops if "contains" in case else stops == case["stops"]
 
 
 @pytest.mark.parametrize("case", SUITE["calendar_cases"], ids=lambda case: case["name"])

@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from app.ride_rules import edited, status_from_data
+from app.ride_rules import FindRoutes, edited, status_from_data
 from app.transit import normalize_stop_name
 
 
@@ -440,12 +440,16 @@ class Database:
             return _row_to_ride_dict(row)
 
     def update_ride(
-        self, user_id: int, ride_id: int, changes: dict[str, Any]
+        self,
+        user_id: int,
+        ride_id: int,
+        changes: dict[str, Any],
+        find_routes: FindRoutes | None = None,
     ) -> dict[str, Any] | None:
         """Applies what a person changed; see ride_rules.edited. Raises InvalidEdit."""
         with self.batch():
             ride = self.get_ride(user_id, ride_id)
-            return self.save_ride(edited(ride, changes)) if ride else None
+            return self.save_ride(edited(ride, changes, find_routes)) if ride else None
 
     def soft_delete_ride(self, user_id: int, ride_id: int, note: str = "") -> dict[str, Any] | None:
         """Hides a ride but keeps everything else about it, so that restoring brings it all back."""
