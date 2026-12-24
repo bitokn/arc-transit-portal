@@ -2,7 +2,8 @@
 # Online WAL-safe SQLite backup helper for Arc Transit Portal (bus-tracker).
 # Safe to run while the app is live (uses SQLite's online .backup API, never cp).
 # When run as root, takes the SQLite snapshot as SNAPSHOT_USER (default: busbot)
-# so it never creates root-owned -wal/-shm files that could lock out the service.
+# inside its own SNAPSHOT_USER-owned directory, then compresses into a separate
+# root-only directory so root never writes inside a user-owned folder.
 #
 # Environment variables (all optional):
 #   DB_PATH            Path to the live SQLite DB (default: /opt/bus-tracker/data/bus_tracker.db)
@@ -38,24 +39,28 @@ if [[ -z "$BACKUP_DIR" && -z "$BACKUP_GCS_BUCKET" ]]; then
   exit 1
 fi
 
-tmp_dir="$(mktemp -d /tmp/bus-tracker-backup.XXXXXX)"
+# Keep snapshot dir (possibly owned by SNAPSHOT_USER) strictly separate from
+# archive dir (always owned by the caller / root).
+snap_dir="$(mktemp -d /tmp/bus-tracker-snap.XXXXXX)"
+arch_dir="$(mktemp -d /tmp/bus-tracker-arch.XXXXXX)"
+chmod 700 "$snap_dir" "$arch_dir"
 cleanup() {
-  rm -rf "$tmp_dir"
+  rm -rf "$snap_dir" "$arch_dir"
 }
 trap cleanup EXIT
 
 ts="$(date -u +%Y%m%d-%H%M%SZ)"
-tmp_db="$tmp_dir/bus_tracker.db"
+tmp_db="$snap_dir/bus_tracker.db"
 archive_name="bus_tracker-${ts}.db.gz"
-archive_tmp="$tmp_dir/$archive_name"
+archive_tmp="$arch_dir/$archive_name"
 
 if [[ "$(id -u)" -eq 0 && -n "$SNAPSHOT_USER" && "$SNAPSHOT_USER" != "root" ]]; then
   if ! id -u "$SNAPSHOT_USER" >/dev/null 2>&1; then
     echo "error: SNAPSHOT_USER '$SNAPSHOT_USER' does not exist" >&2
     exit 1
   fi
-  chown "$SNAPSHOT_USER" "$tmp_dir"
-  chmod 700 "$tmp_dir"
+  chown "$SNAPSHOT_USER" "$snap_dir"
+  chmod 700 "$snap_dir"
   if command -v runuser >/dev/null 2>&1; then
     runuser -u "$SNAPSHOT_USER" -- sqlite3 -cmd ".timeout 10000" "$DB_PATH" ".backup '$tmp_db'"
   elif command -v sudo >/dev/null 2>&1; then
