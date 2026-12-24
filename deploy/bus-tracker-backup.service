@@ -1,0 +1,12 @@
+[Unit]
+Description=Arc Transit Portal online SQLite backup
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/bus-tracker/backup_db.sh
+# Override BACKUP_GCS_BUCKET via /etc/systemd/system/bus-tracker-backup.service.d/gcs.conf
+Environment=DB_PATH=/opt/bus-tracker/data/bus_tracker.db
+Environment=BACKUP_DIR=/var/backups/bus-tracker
+Environment=KEEP_DAYS=14

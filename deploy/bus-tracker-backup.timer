@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily backup for Arc Transit Portal SQLite database
+
+[Timer]
+OnCalendar=*-*-* 10:20:00 UTC
+RandomizedDelaySec=10m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
